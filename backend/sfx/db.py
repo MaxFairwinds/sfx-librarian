@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+import sqlite3
+
+from . import config
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sources (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    vendor TEXT,
+    license_type TEXT,
+    commercial_use INTEGER,          -- 1 yes, 0 no, NULL = not confirmed yet
+    access_ends TEXT,
+    notes TEXT
+);
+CREATE TABLE IF NOT EXISTS roots (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    source_id INTEGER NOT NULL REFERENCES sources(id)
+);
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    ext TEXT NOT NULL,
+    root_id INTEGER REFERENCES roots(id),
+    source_id INTEGER REFERENCES sources(id),
+    hash TEXT,
+    size INTEGER,
+    mtime REAL,
+    duration REAL,
+    sample_rate INTEGER,
+    bit_depth INTEGER,
+    channels INTEGER,
+    dup_of INTEGER REFERENCES files(id),
+    missing INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    added_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS files_hash ON files(hash);
+CREATE INDEX IF NOT EXISTS files_root ON files(root_id);
+CREATE INDEX IF NOT EXISTS files_source ON files(source_id);
+CREATE TABLE IF NOT EXISTS metadata (
+    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    cat_id TEXT,
+    category TEXT COLLATE NOCASE,
+    subcategory TEXT COLLATE NOCASE,
+    fx_name TEXT,
+    description TEXT,
+    keywords TEXT,
+    creator TEXT,
+    library TEXT,
+    user_edited INTEGER NOT NULL DEFAULT 0,
+    auto_description INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS metadata_category ON metadata(category);
+CREATE TABLE IF NOT EXISTS features (
+    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    loudness REAL, peak REAL, brightness REAL, onset_count INTEGER
+);
+CREATE TABLE IF NOT EXISTS peaks (
+    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    n INTEGER NOT NULL,
+    data BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collections (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS collection_items (
+    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    added_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (collection_id, file_id)
+);
+CREATE INDEX IF NOT EXISTS collection_items_file ON collection_items(file_id);
+CREATE TABLE IF NOT EXISTS usage (
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    project TEXT NOT NULL,
+    date TEXT NOT NULL DEFAULT (date('now')),
+    PRIMARY KEY (file_id, project)
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+    name, fx_name, description, keywords, category, library, folders,
+    tokenize = 'porter unicode61 remove_diacritics 2',
+    prefix = '2 3 4'
+);
+INSERT OR IGNORE INTO collections (id, name) VALUES (1, 'Favorites');
+"""
+
+FAVORITES_ID = 1
+
+
+def connect() -> sqlite3.Connection:
+    config.HOME.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(config.DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def init() -> None:
+    conn = connect()
+    try:
+        conn.executescript(SCHEMA)
+        conn.commit()
+    finally:
+        conn.close()

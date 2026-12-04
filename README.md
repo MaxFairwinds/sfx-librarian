@@ -1,0 +1,53 @@
+# SFX Library Manager
+
+Local Mac app that indexes SFX libraries, searches them, previews with a waveform, and drags files or regions into Logic. Built from the build outline of Dec 3, 2026; this is Milestone 1 (find and drag).
+
+## Layout
+
+- `backend/` — Python (uv). Scanner, SQLite + FTS5 index, local API on `127.0.0.1:47810`.
+- `app/` — TypeScript + Vite UI, and the Tauri shell in `app/src-tauri/`.
+- `data/` — the index (`index.db`) and a cache of exported regions and converted files. Safe to delete; a scan rebuilds it. Library audio files are only ever read.
+
+## Everyday use
+
+```sh
+cd backend
+uv run sfx discover ~/Desktop        # list folders that contain audio
+uv run sfx add "/path/to/Library A" "/path/to/Library B"   # one license row per folder
+uv run sfx scan                      # index new and changed files; safe to interrupt and re-run
+uv run sfx stats
+uv run sfx search gravel footsteps slow
+uv run sfx serve                     # API + UI at http://127.0.0.1:47810
+```
+
+Folders can also be added and scanned from the Libraries dialog in the UI.
+
+## Mac app (needed for dragging into Logic)
+
+Requires Rust. It is installed in `~/.cargo/bin`; add that to `PATH` if `cargo` is not found.
+
+```sh
+cd app
+npm install
+npm run build          # the backend also serves this build in a browser
+npm run tauri dev      # development window
+npm run tauri build    # SFX Library.app in src-tauri/target/release/bundle/macos
+```
+
+Version pins, do not bump one without the others: the drag plugin keeps the `tauri` crate at 2.11.x, so `tauri-macros` is pinned to 2.6.3 in `Cargo.lock` and `@tauri-apps/api` to 2.11 in `package.json`.
+
+The app starts the backend from `backend/.venv` in this checkout and stops it on quit. Set `SFX_BACKEND_DIR` if the checkout moves.
+
+## Search
+
+Words are ANDed, the last word matches as a prefix, `"quoted phrases"` stay together, `-word` excludes. If nothing matches every word, results matching any word are shown. Favorites and previously used sounds rank slightly higher. Duplicates and files no longer on disk are hidden.
+
+## API
+
+`GET /search`, `GET /similar` (501 until embeddings exist), `GET /file/{id}`, `GET /file/{id}/audio`, `GET /file/{id}/peaks`, `GET /file/{id}/drag`, `POST /export-region`, `GET|POST /collections`, `PUT|DELETE /collections/{id}/files/{file_id}`, `GET /sources`, `PATCH /sources/{id}`, `POST /roots`, `POST /scan`, `GET /status`. Interactive docs at `/api-docs`.
+
+## Notes
+
+- Libraries start with commercial use "not confirmed". "Cleared only" in the UI and `commercial_only=true` in the API return only libraries marked Yes.
+- The identity hash used for duplicates and moved files is the file size plus the first 256 KB, not the whole file.
+- UCS CatIDs in filenames are recognised by their category prefix; subcategory names come from embedded metadata when present.

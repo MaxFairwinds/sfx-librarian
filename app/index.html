@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SFX Library</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header id="top">
+      <div class="search">
+        <input id="q" type="text" placeholder="Search sounds   ( / )" autocomplete="off" spellcheck="false" />
+        <span id="count"></span>
+      </div>
+      <div class="filters">
+        <select id="f-category" title="Category"></select>
+        <select id="f-library" title="Library"></select>
+        <select id="f-duration" title="Duration">
+          <option value="">Any length</option>
+          <option value="0-2">Under 2 s</option>
+          <option value="2-10">2 – 10 s</option>
+          <option value="10-60">10 – 60 s</option>
+          <option value="60-">Over 1 min</option>
+        </select>
+        <select id="f-channels" title="Channels">
+          <option value="">Any channels</option>
+          <option value="1">Mono</option>
+          <option value="2">Stereo</option>
+          <option value="3">Multichannel</option>
+        </select>
+        <label class="check" title="Only libraries marked as cleared for commercial use"><input id="f-commercial" type="checkbox" /> Cleared only</label>
+        <span class="spacer"></span>
+        <span id="scan-status"></span>
+        <button id="btn-libraries">Libraries</button>
+      </div>
+    </header>
+
+    <aside id="side">
+      <div class="side-title">Collections</div>
+      <div id="collections"></div>
+      <input id="new-collection" type="text" placeholder="+ New collection" spellcheck="false" />
+      <div class="keys">
+        <div><kbd>/</kbd> search</div>
+        <div><kbd>↑</kbd><kbd>↓</kbd> move + preview</div>
+        <div><kbd>space</kbd> play / pause</div>
+        <div><kbd>F</kbd> favorite</div>
+        <div><kbd>S</kbd> more like this</div>
+        <div><kbd>L</kbd> loop · <kbd>M</kbd> mono</div>
+        <div><kbd>esc</kbd> clear selection</div>
+      </div>
+    </aside>
+
+    <main id="main">
+      <div class="thead">
+        <span></span><span>Name</span><span>Description</span><span>Category</span><span>Library</span>
+        <span class="num">Length</span><span class="num">Format</span>
+      </div>
+      <div id="rows" tabindex="0"></div>
+      <div id="empty" hidden></div>
+    </main>
+
+    <footer id="player">
+      <div class="now">
+        <div class="now-text">
+          <div id="now-name">No sound selected</div>
+          <div id="now-desc"></div>
+        </div>
+        <div id="now-meta"></div>
+      </div>
+      <div id="wave-wrap"><canvas id="wave"></canvas><div id="wave-msg"></div></div>
+      <div class="controls">
+        <button id="btn-play" title="Play / pause (space)">Play</button>
+        <span id="time">0:00.0 / 0:00.0</span>
+        <label class="check"><input id="c-loop" type="checkbox" /> Loop</label>
+        <label class="check"><input id="c-mono" type="checkbox" /> Mono</label>
+        <label class="check"><input id="c-auto" type="checkbox" checked /> Play on select</label>
+        <label class="slider">Vol <input id="c-vol" type="range" min="0" max="1" step="0.01" value="0.9" /></label>
+        <label class="slider">Speed <input id="c-rate" type="range" min="0.25" max="2" step="0.01" value="1" /><span id="rate-label">1.00×</span></label>
+        <span class="spacer"></span>
+        <span id="drag-region" class="dragchip" draggable="true" hidden></span>
+        <span id="drag-file" class="dragchip" draggable="true" hidden>Drag file to Logic</span>
+        <button id="btn-reveal" class="ghost" hidden>Show in Finder</button>
+      </div>
+    </footer>
+
+    <div id="menu" hidden></div>
+    <div id="toast" hidden></div>
+    <dialog id="libraries">
+      <div class="dlg-head"><h2>Libraries and licenses</h2><button id="lib-close" class="ghost">Close</button></div>
+      <p class="hint">One row per library folder. “Cleared only” search and the spotting pipeline use the Commercial use column; libraries start as not confirmed.</p>
+      <div id="lib-table"></div>
+      <div class="lib-add">
+        <input id="lib-path" type="text" placeholder="/path/to/a/library/folder" spellcheck="false" />
+        <button id="lib-add">Add folder</button>
+        <button id="lib-scan">Scan for new files</button>
+      </div>
+    </dialog>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
