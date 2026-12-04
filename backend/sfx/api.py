@@ -68,14 +68,17 @@ def _filters(category, source_id, commercial_only, min_duration, max_duration, c
 def search(q: str = "", mode: str = "auto", category: str | None = None, source_id: int | None = None,
            commercial_only: bool = False, min_duration: float | None = None, max_duration: float | None = None,
            channels: int | None = None, sample_rate: int | None = None, collection_id: int | None = None,
-           include_duplicates: bool = False, limit: int = 100, offset: int = 0):
-    """mode: auto (keywords + meaning when embeddings exist), keyword, or semantic (meaning only)."""
+           include_duplicates: bool = False, limit: int = 100, offset: int = 0, meaning: str | None = None):
+    """mode: auto (keywords + meaning when embeddings exist), keyword, or semantic (meaning only).
+    meaning: optional sentence describing the sound; matched by CLAP in place of q, which then only supplies
+    the keywords. Used by the spotting script, which has both a few keywords and a description per cue."""
     f = _filters(category, source_id, commercial_only, min_duration, max_duration, channels, sample_rate,
                  collection_id, include_duplicates)
     limit, offset = max(1, min(limit, 500)), max(0, offset)
     with conn() as c:
-        if mode != "keyword" and q.strip() and _semantic(c):
-            qvec = qmodel.text(q)
+        described = (meaning or "").strip() or q.strip()
+        if mode != "keyword" and described and _semantic(c):
+            qvec = qmodel.text(described)
             if mode == "semantic":
                 res = searchmod.by_vector(c, qvec, f, searchmod.POOL, vindex)
                 res["results"] = res["results"][offset:offset + limit]
@@ -441,7 +444,8 @@ def status():
         emb = vectors.counts(c)
         _semantic(c)
     emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading, error=qmodel.error)
-    return {"files": n, "roots": roots, "scan": _scan, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
+    # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`).
+    return {"api": 4, "files": n, "roots": roots, "scan": _scan, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
             "embeddings": emb}
 
 

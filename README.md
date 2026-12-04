@@ -1,6 +1,6 @@
 # SFX Library Manager
 
-Local Mac app that indexes SFX libraries, searches them, previews with a waveform, and drags files or regions into Logic. Built from the build outline of Dec 3, 2026; Milestones 1 to 3 are built (find and drag, search by meaning, curate); Milestone 4 (spotting) is not.
+Local Mac app that indexes SFX libraries, searches them, previews with a waveform, and drags files or regions into Logic. Built from the build outline of Dec 3, 2026; All four milestones are built: find and drag, search by meaning, curate, and spot.
 
 ## Layout
 
@@ -91,12 +91,46 @@ Vectors are stored in `index.db`. Run the embed on the fastest Mac (Apple silico
 - **Licenses:** set license type, commercial use and an access end date per library in the Libraries dialog; one change can be applied to every library from the same vendor. A library whose access end date has passed stops counting as cleared.
 - **Usage and audit:** collections double as projects. Dropping a sound into Logic while a project collection is open records the use; so does "Mark as used in…" in the right-click menu, or "Mark all its sounds as used" on the collection. `uv run sfx audit [--project NAME] [--csv]`, or Export CSV in the Libraries dialog, lists every recorded use with its license status, problems first.
 
+## Spotting (video to cue sheet)
+
+```sh
+cd backend
+uv run sfx spot "/path/to/cut.mov" --screenplay script.txt --shot-list shots.txt --start-tc 01:00:00:00
+```
+
+What it does, in order:
+
+1. **Shot breakdown:** finds the cuts and saves three frames per shot (more for long shots).
+2. **Describe:** sends the frames, and the screenplay and shot list if given, to Claude, which lists what needs sound per shot: ambience, hard effects and foley, each with in and out times, a few keywords and a one-sentence description. This is the only step that sends anything off this Mac. It needs an Anthropic account: `ant auth login`, or set `ANTHROPIC_API_KEY`. `--shots-only` stops before it and reports how many frames it would send.
+3. **Sync hints:** finds abrupt sounds in the video's own audio track and lists the ones that fall inside each effect or foley cue, as likely moments for footsteps and impacts.
+4. **Search:** each cue is searched through the local API, keywords by words and the description by meaning, the same search the app runs. Ambiences prefer recordings long enough to cover the cue.
+5. **Output**, in `data/spotting/<video name>/` (or `--out`):
+   - `cue_sheet.csv` and `cue_sheet.json`: every cue with its top candidates (5 by default, `--candidates N`), their library and license status.
+   - `markers.mid`: one marker per cue as a MIDI file at 120 bpm. Import it into a Logic project set to 120 bpm, with the project start at the video's first frame. `markers.txt` has the same list as timecode and name.
+   - `candidates/`: a copy of each candidate named by the cue's timecode, e.g. `01-00-03-00 C002-1 Door Slam.wav`. Long recordings are cut to an excerpt around the part that matched.
+
+Only libraries confirmed for commercial use are searched. While none is confirmed, every cue comes back empty and the script says so; `--include-unconfirmed` searches everything and labels each candidate with its license status.
+
+The steps save their results, so a run that stops can be started again with the same command. The cues are in `cues.json` in the output folder: edit them and run again to search the edited list without describing the video again (`--redo` starts over). To skip the describe step entirely, write the cues yourself and pass `--cues FILE`:
+
+```json
+[
+  {"start": 3.0, "end": 3.6, "kind": "hard_effect", "title": "Door slam",
+   "keywords": "door slam", "description": "A wooden door slams shut"}
+]
+```
+
+`start` (seconds from the first frame) and one of `keywords` or `description` are required; `kind` is `ambience`, `hard_effect` or `foley`.
+
+`--collection NAME` also puts every candidate in a collection of that name, to audition in the app. Timecode is non-drop. The model sees a few stills per shot, so its in and out times are estimates; the sync hints are measured from the audio.
+
 ## API
 
-`GET /search`, `GET /similar`, `GET /file/{id}`, `GET /file/{id}/audio`, `GET /file/{id}/peaks`, `GET /file/{id}/drag`, `POST /export-region`, `GET|POST /collections`, `PUT|DELETE /collections/{id}/files/{file_id}`, `POST /similar-region`, `PATCH /metadata`, `POST /write-back`, `POST /usage`, `GET /audit`, `POST /audit/export`, `PATCH /collections/{id}`, `POST /collections/{id}/mark-used`, `GET /sources`, `PATCH /sources/{id}`, `POST /roots`, `POST /scan`, `GET /status`. Interactive docs at `/api-docs`.
+`GET /search` (`meaning=` matches a description by sound while `q` supplies the keywords), `GET /similar`, `GET /file/{id}`, `GET /file/{id}/audio`, `GET /file/{id}/peaks`, `GET /file/{id}/drag`, `POST /export-region`, `GET|POST /collections`, `PUT|DELETE /collections/{id}/files/{file_id}`, `POST /similar-region`, `PATCH /metadata`, `POST /write-back`, `POST /usage`, `GET /audit`, `POST /audit/export`, `PATCH /collections/{id}`, `POST /collections/{id}/mark-used`, `GET /sources`, `PATCH /sources/{id}`, `POST /roots`, `POST /scan`, `GET /status`. Interactive docs at `/api-docs`.
 
 ## Notes
 
 - Libraries start with commercial use "not confirmed". "Cleared only" in the UI and `commercial_only=true` in the API return only libraries marked Yes.
 - The identity hash used for duplicates and moved files is the file size plus the first 256 KB, not the whole file.
+- ffmpeg is needed for spotting only; a copy comes with the `imageio-ffmpeg` package, and one on `PATH` is used in preference.
 - UCS CatIDs in filenames are recognised by their category prefix; subcategory names come from embedded metadata when present.
