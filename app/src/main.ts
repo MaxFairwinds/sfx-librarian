@@ -18,7 +18,8 @@ const els = {
   rate: $<HTMLInputElement>("c-rate"), rateLabel: $("rate-label"), dragRegion: $("drag-region"),
   dragFile: $("drag-file"), reveal: $("btn-reveal"), nowName: $("now-name"), nowDesc: $("now-desc"),
   nowMeta: $("now-meta"), waveMsg: $("wave-msg"), menu: $("menu"), toast: $("toast"),
-  scanStatus: $("scan-status"), libraries: $<HTMLDialogElement>("libraries"), libTable: $("lib-table"),
+  scanStatus: $("scan-status"), mode: $<HTMLSelectElement>("f-mode"), similarChip: $("similar-chip"),
+  regionSimilar: $("btn-region-similar"), libraries: $<HTMLDialogElement>("libraries"), libTable: $("lib-table"),
 };
 
 // ---------------------------------------------------------------- state
@@ -33,6 +34,9 @@ let searchSeq = 0;
 let loadingMore = false;
 const dragPaths = new Map<number, string>();
 let regionPath: { key: string; path: string } | null = null;
+// When set, the list shows sounds similar to a sound or selection, not the text query.
+let similar: { label: string; run: () => Promise<SearchResult> } | null = null;
+let semanticReady = false;
 
 // ---------------------------------------------------------------- formatting
 function fmtTime(t: number | null): string {
@@ -61,7 +65,7 @@ function toast(msg: string) {
 function searchParams(offset: number) {
   const [min, max] = els.duration.value ? els.duration.value.split("-") : ["", ""];
   return {
-    q: els.q.value.trim() ? els.q.value : "", category: els.category.value, source_id: els.library.value,
+    q: els.q.value.trim() ? els.q.value : "", mode: els.mode.value, category: els.category.value, source_id: els.library.value,
     commercial_only: els.commercial.checked, min_duration: min, max_duration: max, channels: els.channels.value,
     collection_id: collectionId, include_duplicates: collectionId !== null, limit: PAGE, offset,
   };
@@ -71,9 +75,11 @@ async function runSearch() {
   const seq = ++searchSeq;
   let res: SearchResult;
   try {
-    res = await api.search(searchParams(0));
+    res = similar ? await similar.run() : await api.search(searchParams(0));
   } catch (e) {
-    if (seq === searchSeq) showEmpty(`Cannot reach the search backend: ${(e as Error).message}`);
+    if (seq !== searchSeq) return;
+    if (similar) { toast((e as Error).message); setSimilar(null); return; }
+    showEmpty(`Cannot reach the search backend: ${(e as Error).message}`);
     return;
   }
   if (seq !== searchSeq) return; // a newer query has been sent
@@ -94,7 +100,7 @@ async function runSearch() {
 }
 
 async function loadMore() {
-  if (loadingMore || results.length >= total) return;
+  if (loadingMore || similar || results.length >= total) return;
   loadingMore = true;
   const seq = searchSeq;
   try {
@@ -216,7 +222,8 @@ function loadSound(r: Row, play: boolean) {
   clearTimeout(prefetchTimer);
   if (inTauri) prefetchTimer = window.setTimeout(() => void dragPathFor(r), 250);
 
-  if (play && !r.error) void playFrom(0);
+  // A match inside a long file (say an owl two minutes into an ambience) starts playing at that spot.
+  if (play && !r.error) void playFrom(r.match_start ?? 0);
 }
 
 async function playFrom(t: number | null) {
@@ -255,6 +262,7 @@ function tick() {
 
 function updateRegionUi(r: Region | null) {
   audio.loop = els.loop.checked && !r; // with a selection, looping is handled in tick()
+  els.regionSimilar.hidden = !(r && semanticReady);
   if (r && inTauri) {
     els.dragRegion.hidden = false;
     els.dragRegion.textContent = `Drag selection to Logic (${(r.end - r.start).toFixed(2)} s)`;
@@ -319,8 +327,24 @@ async function toggleFav(i: number) {
   try { await api.setInCollection(FAVORITES, r.id, !!r.fav); void refreshFacets(); } catch (e) { toast((e as Error).message); }
 }
 
-async function moreLikeThis(r: Row) {
-  try { await api.similar(r.id); } catch (e) { toast((e as Error).message); }
+function setSimilar(next: typeof similar) {
+  similar = next;
+  els.similarChip.hidden = !next;
+  els.similarChip.textContent = next ? `Like: ${next.label}` : "";
+  void runSearch();
+}
+
+function moreLikeThis(r: Row) {
+  setSimilar({ label: r.name, run: () => api.similar(r.id, els.commercial.checked) });
+}
+
+function likeSelection() {
+  if (!current || !wave.region) return;
+  const r = current, reg = { ...wave.region };
+  setSimilar({
+    label: `${(reg.end - reg.start).toFixed(1)} s of ${r.name}`,
+    run: () => api.similarRegion(r.id, reg.start, reg.end, els.commercial.checked),
+  });
 }
 
 function renderCollections() {
@@ -355,7 +379,7 @@ function openRowMenu(x: number, y: number, i: number) {
     ...(inCollection !== null ? [["Remove from this collection", () => {
       api.setInCollection(inCollection, r.id, false).then(() => { void refreshFacets(); void runSearch(); }, fail);
     }] as MenuItem] : []),
-    ["More like this", () => void moreLikeThis(r)],
+    ["More like this", () => moreLikeThis(r)],
     ["Show in Finder", () => void api.reveal(r.id).catch(fail)],
     ["Copy file path", () => void navigator.clipboard.writeText(r.path).catch(fail)],
   ]);
@@ -404,12 +428,18 @@ async function pollStatus() {
   try {
     const s = await api.status();
     dragIcon = s.drag_icon;
+    const em = s.embeddings;
+    semanticReady = em.ready;
+    els.mode.hidden = !em.ready;
     const sc = s.scan;
     if (sc.running) {
       const where = sc.root ? sc.root.split("/").pop() : "";
       els.scanStatus.textContent = sc.phase === "indexing" ? `Indexing ${where}: ${sc.done.toLocaleString()} / ${sc.total.toLocaleString()}` : `Scanning ${where}…`;
     } else {
-      els.scanStatus.textContent = sc.error ? `Scan failed: ${sc.error}` : "";
+      els.scanStatus.textContent = sc.error ? `Scan failed: ${sc.error}`
+        : em.error ? `Sound matching unavailable: ${em.error}`
+        : em.loading ? "Loading sound-matching model…"
+        : em.embedded > 0 && em.embedded < em.total ? `Sound matching covers ${em.embedded.toLocaleString()} of ${em.total.toLocaleString()} sounds` : "";
       if (scanWasRunning) { await refreshFacets(); void runSearch(); toast("Scan finished"); }
     }
     scanWasRunning = sc.running;
@@ -422,8 +452,14 @@ async function pollStatus() {
 
 // ---------------------------------------------------------------- events
 let debounce = 0;
-els.q.addEventListener("input", () => { clearTimeout(debounce); debounce = window.setTimeout(runSearch, 80); });
-for (const el of [els.category, els.library, els.duration, els.channels, els.commercial]) el.addEventListener("change", () => void runSearch());
+els.q.addEventListener("input", () => {
+  clearTimeout(debounce);
+  if (similar) { similar = null; els.similarChip.hidden = true; } // typing goes back to text search
+  debounce = window.setTimeout(runSearch, 80);
+});
+els.similarChip.addEventListener("click", () => setSimilar(null));
+els.regionSimilar.addEventListener("click", likeSelection);
+for (const el of [els.category, els.library, els.duration, els.channels, els.commercial, els.mode]) el.addEventListener("change", () => void runSearch());
 
 els.rows.addEventListener("click", (e) => {
   const t = e.target as HTMLElement;
@@ -512,7 +548,7 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === " ") { e.preventDefault(); togglePlay(); }
   else if (e.key === "Enter") { if (sel >= 0) { e.preventDefault(); void playFrom(wave.region?.start ?? 0); } }
   else if (k === "f") void toggleFav(sel);
-  else if (k === "s") { if (results[sel]) void moreLikeThis(results[sel]); }
+  else if (k === "s") { if (wave.region && current) likeSelection(); else if (results[sel]) moreLikeThis(results[sel]); }
   else if (k === "l") { els.loop.checked = !els.loop.checked; updateRegionUi(wave.region); }
   else if (k === "m") { els.mono.checked = !els.mono.checked; els.mono.dispatchEvent(new Event("change")); }
   else if (e.key === "Escape") wave.setRegion(null, true);

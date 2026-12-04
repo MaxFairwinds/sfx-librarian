@@ -83,6 +83,23 @@ def cmd_scan(a):
         print(f"skipped (folder not found): {p}")
 
 
+def cmd_embed(a):
+    from . import vectors
+
+    def progress(p):
+        if p["phase"] == "embedding":
+            rate = p["done"] / max(p["seconds"], 1e-6)
+            left = (p["total"] - p["done"]) / max(rate, 1e-6)
+            sys.stderr.write(f"\r{p['done']}/{p['total']} files, {rate:.1f}/s, about {left / 60:.0f} min left   ")
+        else:
+            sys.stderr.write(f"{p['phase']}… ({p['total']} files to embed)\n")
+        sys.stderr.flush()
+
+    t = vectors.embed_all(a.model, a.limit, progress)
+    sys.stderr.write("\n")
+    print(", ".join(f"{k} {v}" for k, v in t.items()))
+
+
 def cmd_search(a):
     with db.connect() as conn:
         res = searchmod.search(conn, " ".join(a.query), searchmod.Filters(commercial_only=a.commercial), a.limit)
@@ -127,6 +144,11 @@ def main():
     s.set_defaults(fn=cmd_relocate)
     s = sub.add_parser("scan", help="index new and changed files in all library folders")
     s.set_defaults(fn=cmd_scan)
+    s = sub.add_parser("embed", help="build CLAP embeddings for search by meaning; resumable")
+    s.add_argument("--limit", type=int, help="embed at most this many files in this run")
+    s.add_argument("--model", choices=["clap-general", "clap-unfused"],
+                   help="switching model discards the existing embeddings")
+    s.set_defaults(fn=cmd_embed)
     s = sub.add_parser("search", help="search from the terminal")
     s.add_argument("query", nargs="+"); s.add_argument("--limit", type=int, default=20)
     s.add_argument("--commercial", action="store_true"); s.set_defaults(fn=cmd_search)

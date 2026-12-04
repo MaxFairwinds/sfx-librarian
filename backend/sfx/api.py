@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import audio, config, db, ingest
+from . import audio, config, db, ingest, vectors
 from . import search as searchmod
 
 app = FastAPI(title="SFX Library Manager", docs_url="/api-docs")
@@ -24,6 +24,14 @@ app.add_middleware(
 
 db.init()
 audio.prune_cache()
+vindex = vectors.VectorIndex()
+qmodel = vectors.QueryModel()
+
+
+def _semantic(c) -> bool:
+    """True when vector search can run right now. Starts loading the model if there are vectors to search."""
+    vindex.refresh(c)
+    return len(vindex) > 0 and qmodel.ensure(vindex.model)
 
 
 @contextmanager
@@ -50,20 +58,69 @@ def _on_disk(row) -> str:
 
 # --- search -------------------------------------------------------------------
 
+def _filters(category, source_id, commercial_only, min_duration, max_duration, channels, sample_rate,
+             collection_id, include_duplicates) -> searchmod.Filters:
+    return searchmod.Filters(category, source_id, commercial_only, min_duration, max_duration, channels, sample_rate,
+                             collection_id, include_duplicates)
+
+
 @app.get("/search")
-def search(q: str = "", category: str | None = None, source_id: int | None = None, commercial_only: bool = False,
-           min_duration: float | None = None, max_duration: float | None = None, channels: int | None = None,
-           sample_rate: int | None = None, collection_id: int | None = None, include_duplicates: bool = False,
-           limit: int = 100, offset: int = 0):
-    f = searchmod.Filters(category, source_id, commercial_only, min_duration, max_duration, channels, sample_rate,
-                          collection_id, include_duplicates)
+def search(q: str = "", mode: str = "auto", category: str | None = None, source_id: int | None = None,
+           commercial_only: bool = False, min_duration: float | None = None, max_duration: float | None = None,
+           channels: int | None = None, sample_rate: int | None = None, collection_id: int | None = None,
+           include_duplicates: bool = False, limit: int = 100, offset: int = 0):
+    """mode: auto (keywords + meaning when embeddings exist), keyword, or semantic (meaning only)."""
+    f = _filters(category, source_id, commercial_only, min_duration, max_duration, channels, sample_rate,
+                 collection_id, include_duplicates)
+    limit, offset = max(1, min(limit, 500)), max(0, offset)
     with conn() as c:
-        return searchmod.search(c, q, f, max(1, min(limit, 500)), max(0, offset))
+        if mode != "keyword" and q.strip() and _semantic(c):
+            qvec = qmodel.text(q)
+            if mode == "semantic":
+                res = searchmod.by_vector(c, qvec, f, searchmod.POOL, vindex)
+                res["results"] = res["results"][offset:offset + limit]
+                return res
+            return searchmod.hybrid(c, q, f, limit, offset, vindex, qvec)
+        return searchmod.search(c, q, f, limit, offset)
 
 
 @app.get("/similar")
-def similar(file_id: int):
-    raise HTTPException(501, "Similar-sound search needs CLAP embeddings (Milestone 2), which are not built yet.")
+def similar(file_id: int, category: str | None = None, source_id: int | None = None, commercial_only: bool = False,
+            min_duration: float | None = None, max_duration: float | None = None, channels: int | None = None,
+            sample_rate: int | None = None, limit: int = 100):
+    """Sounds that sound like this one (CLAP audio-to-audio)."""
+    f = _filters(category, source_id, commercial_only, min_duration, max_duration, channels, sample_rate, None, False)
+    with conn() as c:
+        _file(c, file_id)
+        vindex.refresh(c, force=True)
+        qvec = vindex.vector(file_id)
+        if qvec is None:
+            raise HTTPException(409, "This sound has no embedding yet. Run `sfx embed` to build them.")
+        return searchmod.by_vector(c, qvec, f, max(1, min(limit, 500)), vindex, exclude=file_id)
+
+
+class RegionQuery(BaseModel):
+    file_id: int
+    start: float
+    end: float
+    commercial_only: bool = False
+    limit: int = 100
+
+
+@app.post("/similar-region")
+def similar_region(r: RegionQuery):
+    """Sounds that sound like the selected part of a file."""
+    with conn() as c:
+        path = _on_disk(_file(c, r.file_id))
+        if not _semantic(c):
+            raise HTTPException(409, "The sound-matching model is still loading; try again in a moment."
+                                if qmodel.loading else "No embeddings yet. Run `sfx embed` to build them.")
+        try:
+            qvec = qmodel.audio(path, r.start, r.end)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return searchmod.by_vector(c, qvec, searchmod.Filters(commercial_only=r.commercial_only),
+                                   max(1, min(r.limit, 500)), vindex, exclude=r.file_id)
 
 
 @app.get("/facets")
@@ -282,7 +339,11 @@ def status():
         n = c.execute("SELECT count(*) FROM files WHERE missing = 0").fetchone()[0]
         roots = [dict(r) for r in c.execute(
             "SELECT r.id, r.path, s.name AS source FROM roots r JOIN sources s ON s.id = r.source_id ORDER BY r.path")]
-    return {"files": n, "roots": roots, "scan": _scan, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon()}
+        emb = vectors.counts(c)
+        _semantic(c)
+    emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading, error=qmodel.error)
+    return {"files": n, "roots": roots, "scan": _scan, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
+            "embeddings": emb}
 
 
 class NewRoot(BaseModel):

@@ -118,6 +118,60 @@ def search(conn: sqlite3.Connection, q: str, filters: Filters | None = None, lim
     return {"total": total, "mode": mode, "results": [dict(r) for r in rows]}
 
 
+def allowed_ids(conn: sqlite3.Connection, filters: Filters):
+    """File ids passing the filters, as an array (None when nothing is filtered out beyond the defaults)."""
+    import numpy as np
+
+    where, args = filters.sql()
+    return np.fromiter((r[0] for r in conn.execute(f"SELECT f.id FROM files f {_JOINS} WHERE {where}", args)),
+                       dtype=np.int64)
+
+
+def rows_by_id(conn: sqlite3.Connection, ids: list[int]) -> dict[int, dict]:
+    out: dict[int, dict] = {}
+    for i in range(0, len(ids), 500):
+        part = ids[i:i + 500]
+        marks = ",".join("?" * len(part))
+        for r in conn.execute(f"{_SELECT} FROM files f {_JOINS} WHERE f.id IN ({marks})", part):
+            out[r["id"]] = dict(r)
+    return out
+
+
+RRF_K = 60
+POOL = 200  # how deep each ranked list goes into the fusion
+
+
+def hybrid(conn: sqlite3.Connection, q: str, filters: Filters, limit: int, offset: int, index, qvec) -> dict:
+    """Keyword and CLAP results merged by reciprocal-rank fusion: a sound scores 1/(60+rank)
+    in each list it appears in, so exact names and good-sounding matches both rise."""
+    kw = search(conn, q, filters, POOL, 0)
+    vec = index.search(qvec, allowed_ids(conn, filters), POOL)
+    score: dict[int, float] = {}
+    for rank, r in enumerate(kw["results"] if kw["mode"] == "all" else []):
+        score[r["id"]] = score.get(r["id"], 0.0) + 1.0 / (RRF_K + rank + 1)
+    seg: dict[int, float | None] = {}
+    for rank, (fid, _s, start) in enumerate(vec):
+        score[fid] = score.get(fid, 0.0) + 1.0 / (RRF_K + rank + 1)
+        seg[fid] = start
+    rows = rows_by_id(conn, list(score))
+    ranked = sorted(rows.values(), key=lambda r: -score[r["id"]] * (1.0 + 0.05 * r["fav"] + 0.03 * r["used"]))
+    for r in ranked:
+        r["match_start"] = seg.get(r["id"])
+    return {"total": len(ranked), "mode": "hybrid", "keyword_total": kw["total"] if kw["mode"] == "all" else 0,
+            "results": ranked[offset:offset + limit]}
+
+
+def by_vector(conn: sqlite3.Connection, qvec, filters: Filters, limit: int, index, exclude: int | None = None) -> dict:
+    hits = index.search(qvec, allowed_ids(conn, filters), limit, exclude)
+    rows = rows_by_id(conn, [h[0] for h in hits])
+    out = []
+    for fid, s, start in hits:
+        if fid in rows:
+            rows[fid].update(similarity=round(s, 4), match_start=start)
+            out.append(rows[fid])
+    return {"total": len(out), "mode": "similar", "results": out}
+
+
 def facets(conn: sqlite3.Connection) -> dict:
     live = "f.missing = 0 AND f.dup_of IS NULL"
     cats = conn.execute(
