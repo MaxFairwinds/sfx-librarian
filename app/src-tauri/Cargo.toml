@@ -1,0 +1,15 @@
+[package]
+name = "sfx-library-manager"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "sfx_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-drag = "2"

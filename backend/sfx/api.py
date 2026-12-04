@@ -1,0 +1,304 @@
+"""Local HTTP API. Serves the app UI and the spotting scripts from one index."""
+from __future__ import annotations
+
+import os
+import subprocess
+import threading
+from contextlib import contextmanager
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import audio, config, db, ingest
+from . import search as searchmod
+
+app = FastAPI(title="SFX Library Manager", docs_url="/api-docs")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["tauri://localhost", "http://tauri.localhost", "http://localhost:1420", "http://127.0.0.1:1420"],
+    allow_methods=["*"], allow_headers=["*"], expose_headers=["Content-Range", "Accept-Ranges"],
+)
+
+db.init()
+audio.prune_cache()
+
+
+@contextmanager
+def conn():
+    c = db.connect()
+    try:
+        yield c
+    finally:
+        c.close()
+
+
+def _file(c, file_id: int):
+    row = c.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "no such file")
+    return row
+
+
+def _on_disk(row) -> str:
+    if not os.path.exists(row["path"]):
+        raise HTTPException(410, f"file is not on disk: {row['path']}")
+    return row["path"]
+
+
+# --- search -------------------------------------------------------------------
+
+@app.get("/search")
+def search(q: str = "", category: str | None = None, source_id: int | None = None, commercial_only: bool = False,
+           min_duration: float | None = None, max_duration: float | None = None, channels: int | None = None,
+           sample_rate: int | None = None, collection_id: int | None = None, include_duplicates: bool = False,
+           limit: int = 100, offset: int = 0):
+    f = searchmod.Filters(category, source_id, commercial_only, min_duration, max_duration, channels, sample_rate,
+                          collection_id, include_duplicates)
+    with conn() as c:
+        return searchmod.search(c, q, f, max(1, min(limit, 500)), max(0, offset))
+
+
+@app.get("/similar")
+def similar(file_id: int):
+    raise HTTPException(501, "Similar-sound search needs CLAP embeddings (Milestone 2), which are not built yet.")
+
+
+@app.get("/facets")
+def facets():
+    with conn() as c:
+        return searchmod.facets(c)
+
+
+# --- files --------------------------------------------------------------------
+
+@app.get("/file/{file_id}")
+def file_detail(file_id: int):
+    with conn() as c:
+        row = c.execute(
+            """SELECT f.*, m.cat_id, m.category, m.subcategory, m.fx_name, m.description, m.keywords, m.creator,
+                      m.library AS embedded_library, s.name AS library, s.vendor, s.license_type, s.commercial_use
+               FROM files f LEFT JOIN metadata m ON m.file_id = f.id LEFT JOIN sources s ON s.id = f.source_id
+               WHERE f.id = ?""", (file_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "no such file")
+        out = dict(row)
+        out["collections"] = [r[0] for r in c.execute(
+            "SELECT collection_id FROM collection_items WHERE file_id = ?", (file_id,))]
+        return out
+
+
+@app.get("/file/{file_id}/audio")
+def file_audio(file_id: int, request: Request):
+    """16-bit WAV preview of any indexed file, with byte-range seeking."""
+    with conn() as c:
+        path = _on_disk(_file(c, file_id))
+    try:
+        *_, total = audio.preview_layout(path)
+    except Exception as e:
+        raise HTTPException(415, f"cannot decode: {e}")
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
+    rng = audio.parse_range(request.headers.get("range"), total)
+    if request.headers.get("range") and rng is None:
+        raise HTTPException(416, "bad range", headers={"Content-Range": f"bytes */{total}"})
+    start, end = rng or (0, total - 1)
+    headers["Content-Length"] = str(end - start + 1)
+    if rng:
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+    return StreamingResponse(audio.preview_bytes(path, start, end), status_code=206 if rng else 200,
+                             media_type="audio/wav", headers=headers)
+
+
+@app.get("/file/{file_id}/original")
+def file_original(file_id: int):
+    with conn() as c:
+        return FileResponse(_on_disk(_file(c, file_id)))
+
+
+@app.get("/file/{file_id}/peaks")
+def file_peaks(file_id: int, n: int = 2000):
+    with conn() as c:
+        row = _file(c, file_id)
+        try:
+            return {"duration": row["duration"], "peaks": audio.get_peaks(c, file_id, _on_disk(row), max(100, min(n, 8000)))}
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(415, f"cannot decode: {e}")
+
+
+@app.get("/file/{file_id}/drag")
+def file_drag(file_id: int):
+    """Path of a Logic-ready copy of the whole file (the original when it is already WAV/AIFF)."""
+    with conn() as c:
+        path = _on_disk(_file(c, file_id))
+    return {"path": audio.drag_path(file_id, path)}
+
+
+class Region(BaseModel):
+    file_id: int
+    start: float
+    end: float
+
+
+@app.post("/export-region")
+def export_region(r: Region):
+    with conn() as c:
+        path = _on_disk(_file(c, r.file_id))
+    try:
+        return {"path": audio.export_region(r.file_id, path, r.start, r.end)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/file/{file_id}/reveal")
+def reveal(file_id: int):
+    with conn() as c:
+        path = _on_disk(_file(c, file_id))
+    subprocess.Popen(["open", "-R", path])
+    return {"ok": True}
+
+
+# --- collections ----------------------------------------------------------------
+
+class NewCollection(BaseModel):
+    name: str
+
+
+@app.get("/collections")
+def collections():
+    with conn() as c:
+        return searchmod.facets(c)["collections"]
+
+
+@app.post("/collections")
+def create_collection(body: NewCollection):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "name is empty")
+    with conn() as c:
+        c.execute("INSERT OR IGNORE INTO collections (name) VALUES (?)", (name,))
+        c.commit()
+        return dict(c.execute("SELECT id, name FROM collections WHERE name = ?", (name,)).fetchone())
+
+
+@app.delete("/collections/{collection_id}")
+def delete_collection(collection_id: int):
+    if collection_id == db.FAVORITES_ID:
+        raise HTTPException(400, "Favorites cannot be deleted")
+    with conn() as c:
+        c.execute("DELETE FROM collections WHERE id = ?", (collection_id,))
+        c.commit()
+    return {"ok": True}
+
+
+@app.get("/collections/{collection_id}/files")
+def collection_files(collection_id: int, limit: int = 500, offset: int = 0):
+    with conn() as c:
+        return searchmod.search(c, "", searchmod.Filters(collection_id=collection_id, include_duplicates=True),
+                                limit, offset)
+
+
+@app.put("/collections/{collection_id}/files/{file_id}")
+def collection_add(collection_id: int, file_id: int):
+    with conn() as c:
+        _file(c, file_id)
+        if not c.execute("SELECT 1 FROM collections WHERE id = ?", (collection_id,)).fetchone():
+            raise HTTPException(404, "no such collection")
+        c.execute("INSERT OR IGNORE INTO collection_items (collection_id, file_id) VALUES (?,?)",
+                  (collection_id, file_id))
+        c.commit()
+    return {"ok": True}
+
+
+@app.delete("/collections/{collection_id}/files/{file_id}")
+def collection_remove(collection_id: int, file_id: int):
+    with conn() as c:
+        c.execute("DELETE FROM collection_items WHERE collection_id = ? AND file_id = ?", (collection_id, file_id))
+        c.commit()
+    return {"ok": True}
+
+
+# --- sources / licenses -----------------------------------------------------------
+
+class SourcePatch(BaseModel):
+    vendor: str | None = None
+    license_type: str | None = None
+    commercial_use: bool | None = None
+    access_ends: str | None = None
+    notes: str | None = None
+
+
+@app.get("/sources")
+def sources():
+    with conn() as c:
+        return searchmod.facets(c)["libraries"]
+
+
+@app.patch("/sources/{source_id}")
+def patch_source(source_id: int, body: SourcePatch):
+    fields = body.model_dump(exclude_unset=True)
+    with conn() as c:
+        if not c.execute("SELECT 1 FROM sources WHERE id = ?", (source_id,)).fetchone():
+            raise HTTPException(404, "no such source")
+        for k, v in fields.items():
+            if isinstance(v, str) and not v.strip():
+                v = None
+            c.execute(f"UPDATE sources SET {k} = ? WHERE id = ?", (v, source_id))  # k is a model field name
+        c.commit()
+    return {"ok": True}
+
+
+# --- scan / status ------------------------------------------------------------------
+
+_scan = {"running": False, "phase": None, "root": None, "done": 0, "total": 0, "last": None, "error": None}
+_scan_lock = threading.Lock()
+
+
+def _run_scan():
+    try:
+        _scan["last"] = ingest.scan(progress=_scan.update)
+        _scan["error"] = None
+    except Exception as e:  # surfaced through /status
+        _scan["error"] = str(e)
+    finally:
+        _scan.update(running=False, phase=None, root=None)
+
+
+@app.post("/scan")
+def start_scan():
+    with _scan_lock:
+        if not _scan["running"]:
+            _scan.update(running=True, phase="starting", done=0, total=0)
+            threading.Thread(target=_run_scan, daemon=True).start()
+    return _scan
+
+
+@app.get("/status")
+def status():
+    with conn() as c:
+        n = c.execute("SELECT count(*) FROM files WHERE missing = 0").fetchone()[0]
+        roots = [dict(r) for r in c.execute(
+            "SELECT r.id, r.path, s.name AS source FROM roots r JOIN sources s ON s.id = r.source_id ORDER BY r.path")]
+    return {"files": n, "roots": roots, "scan": _scan, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon()}
+
+
+class NewRoot(BaseModel):
+    path: str
+    name: str | None = None
+    vendor: str | None = None
+
+
+@app.post("/roots")
+def add_root(body: NewRoot):
+    with conn() as c:
+        try:
+            return {"id": ingest.add_root(c, body.path, body.name, body.vendor)}
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+
+if config.UI_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=config.UI_DIST, html=True), name="ui")

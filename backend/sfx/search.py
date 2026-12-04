@@ -1,0 +1,137 @@
+"""Keyword search over the index. The vector half (CLAP) plugs in here in
+Milestone 2 and is fused with this list by reciprocal rank."""
+from __future__ import annotations
+
+import re
+import sqlite3
+from dataclasses import dataclass
+
+from .db import FAVORITES_ID
+
+# bm25 column weights: name, fx_name, description, keywords, category, library, folders
+_WEIGHTS = "10.0, 8.0, 4.0, 4.0, 3.0, 1.0, 2.0"
+
+_SELECT = f"""
+SELECT f.id, f.path, f.name, f.ext, f.duration, f.sample_rate, f.bit_depth, f.channels, f.missing, f.error,
+       m.cat_id, m.category, m.subcategory, m.fx_name, m.description, m.keywords, m.creator,
+       s.id AS source_id, s.name AS library, s.commercial_use,
+       EXISTS (SELECT 1 FROM collection_items ci WHERE ci.file_id = f.id AND ci.collection_id = {FAVORITES_ID}) AS fav,
+       EXISTS (SELECT 1 FROM usage u WHERE u.file_id = f.id) AS used
+"""
+_JOINS = " LEFT JOIN metadata m ON m.file_id = f.id LEFT JOIN sources s ON s.id = f.source_id "
+
+
+@dataclass
+class Filters:
+    category: str | None = None
+    source_id: int | None = None
+    commercial_only: bool = False
+    min_duration: float | None = None
+    max_duration: float | None = None
+    channels: int | None = None
+    sample_rate: int | None = None
+    collection_id: int | None = None
+    include_duplicates: bool = False
+
+    def sql(self) -> tuple[str, list]:
+        where, args = ["f.missing = 0"], []
+        if not self.include_duplicates:
+            where.append("f.dup_of IS NULL")
+        if self.category:
+            where.append("m.category = ?"); args.append(self.category)
+        if self.source_id is not None:
+            where.append("f.source_id = ?"); args.append(self.source_id)
+        if self.commercial_only:
+            where.append("s.commercial_use = 1")
+        if self.min_duration is not None:
+            where.append("f.duration >= ?"); args.append(self.min_duration)
+        if self.max_duration is not None:
+            where.append("f.duration <= ?"); args.append(self.max_duration)
+        if self.channels is not None:
+            where.append("f.channels >= 3" if self.channels >= 3 else "f.channels = ?")
+            if self.channels < 3:
+                args.append(self.channels)
+        if self.sample_rate is not None:
+            where.append("f.sample_rate = ?"); args.append(self.sample_rate)
+        if self.collection_id is not None:
+            where.append("EXISTS (SELECT 1 FROM collection_items c WHERE c.file_id = f.id AND c.collection_id = ?)")
+            args.append(self.collection_id)
+        return " AND ".join(where), args
+
+
+def build_match(q: str, joiner: str = " AND ") -> str | None:
+    """Turn what the user typed into an FTS5 query. Quoted phrases stay phrases,
+    -word excludes, and the last word matches as a prefix so results update while typing."""
+    terms: list[str] = []
+    excluded: list[str] = []
+    tokens = re.findall(r'(-?)"([^"]+)"|(-?)([^\s"]+)', q)
+    for i, (neg1, phrase, neg2, word) in enumerate(tokens):
+        raw = phrase or word
+        words = re.findall(r"\w+", raw, re.UNICODE)
+        if not words:
+            continue
+        term = '"' + " ".join(words) + '"'
+        if neg1 or neg2:
+            excluded.append(term)
+            continue
+        if not phrase and i == len(tokens) - 1 and not q.endswith(" "):
+            term += "*"
+        terms.append(term)
+    if not terms:
+        return None
+    expr = joiner.join(terms)
+    if excluded:
+        expr = f"({expr}) NOT ({' OR '.join(excluded)})"
+    return expr
+
+
+def search(conn: sqlite3.Connection, q: str, filters: Filters | None = None, limit: int = 100,
+           offset: int = 0) -> dict:
+    filters = filters or Filters()
+    where, args = filters.sql()
+    match = build_match(q or "")
+    if not match:
+        total = conn.execute(f"SELECT count(*) FROM files f {_JOINS} WHERE {where}", args).fetchone()[0]
+        order = "fav DESC, f.name COLLATE NOCASE" if filters.collection_id is None else "f.name COLLATE NOCASE"
+        rows = conn.execute(f"{_SELECT} FROM files f {_JOINS} WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
+                            args + [limit, offset]).fetchall()
+        return {"total": total, "mode": "browse", "results": [dict(r) for r in rows]}
+
+    def run(expr: str):
+        base = f"FROM files_fts JOIN files f ON f.id = files_fts.rowid {_JOINS} WHERE files_fts MATCH ? AND {where}"
+        total = conn.execute(f"SELECT count(*) {base}", [expr] + args).fetchone()[0]
+        # bm25 is negative (lower is better); favorites and previously used sounds get a small boost.
+        rows = conn.execute(
+            f"""{_SELECT}, bm25(files_fts, {_WEIGHTS}) AS score {base}
+                ORDER BY score * (1.0 + 0.2 * fav + 0.1 * used) LIMIT ? OFFSET ?""",
+            [expr] + args + [limit, offset]).fetchall()
+        return total, rows
+
+    try:
+        total, rows = run(match)
+        mode = "all"
+        if total == 0 and " AND " in match:
+            total, rows = run(build_match(q, " OR "))
+            mode = "any"
+    except sqlite3.OperationalError:
+        return {"total": 0, "mode": "error", "results": []}
+    return {"total": total, "mode": mode, "results": [dict(r) for r in rows]}
+
+
+def facets(conn: sqlite3.Connection) -> dict:
+    live = "f.missing = 0 AND f.dup_of IS NULL"
+    cats = conn.execute(
+        f"""SELECT m.category AS name, count(*) AS n FROM files f JOIN metadata m ON m.file_id = f.id
+            WHERE {live} AND m.category IS NOT NULL GROUP BY m.category ORDER BY m.category""").fetchall()
+    libs = conn.execute(
+        f"""SELECT s.id, s.name, s.vendor, s.license_type, s.commercial_use, s.access_ends, s.notes,
+                   (SELECT count(*) FROM files f WHERE f.source_id = s.id AND {live}) AS n
+            FROM sources s ORDER BY s.name COLLATE NOCASE""").fetchall()
+    rates = conn.execute(
+        f"SELECT sample_rate AS v, count(*) AS n FROM files f WHERE {live} AND sample_rate IS NOT NULL "
+        "GROUP BY sample_rate ORDER BY sample_rate").fetchall()
+    cols = conn.execute(
+        """SELECT c.id, c.name, (SELECT count(*) FROM collection_items i WHERE i.collection_id = c.id) AS n
+           FROM collections c ORDER BY c.id""").fetchall()
+    return {"categories": [dict(r) for r in cats], "libraries": [dict(r) for r in libs],
+            "sample_rates": [dict(r) for r in rates], "collections": [dict(r) for r in cols]}
