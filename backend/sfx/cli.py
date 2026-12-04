@@ -36,6 +36,35 @@ def cmd_add(a):
     print("Run `sfx scan` to index.")
 
 
+def cmd_roots(a):
+    with db.connect() as conn:
+        for r in conn.execute(
+                "SELECT r.id, r.path, (SELECT count(*) FROM files f WHERE f.root_id = r.id) AS n FROM roots r ORDER BY r.id"):
+            print(f"{r['id']:>4}  {r['n']:>7} files  {'' if os.path.isdir(r['path']) else '[NOT FOUND] '}{r['path']}")
+
+
+def cmd_relocate(a):
+    """After copying the index to another Mac: point library folders at their location there."""
+    conn = db.connect()
+    roots = conn.execute("SELECT id, path FROM roots ORDER BY id").fetchall()
+    if a.root is not None:
+        n = ingest.relocate_root(conn, a.root, a.folder)
+        print(f"root {a.root}: {n} files now under {os.path.realpath(os.path.expanduser(a.folder))}")
+    else:
+        # Match each folder that is missing here to a folder of the same name inside the given parent.
+        parent = os.path.realpath(os.path.expanduser(a.folder))
+        for r in roots:
+            if os.path.isdir(r["path"]):
+                continue
+            candidate = os.path.join(parent, os.path.basename(r["path"]))
+            if os.path.isdir(candidate):
+                print(f"root {r['id']}: {ingest.relocate_root(conn, r['id'], candidate)} files -> {candidate}")
+            else:
+                print(f"root {r['id']}: no folder named {os.path.basename(r['path'])!r} in {parent}")
+    conn.close()
+    print("Run `sfx scan` to check the files against the index.")
+
+
 def cmd_scan(a):
     t0 = time.time()
 
@@ -90,6 +119,12 @@ def main():
     s.add_argument("folder"); s.set_defaults(fn=cmd_discover)
     s = sub.add_parser("add", help="add library folders (one source/license row per folder)")
     s.add_argument("folders", nargs="+"); s.add_argument("--name"); s.add_argument("--vendor"); s.set_defaults(fn=cmd_add)
+    s = sub.add_parser("roots", help="list library folders and whether they are present on this Mac")
+    s.set_defaults(fn=cmd_roots)
+    s = sub.add_parser("relocate", help="point library folders at a new location, e.g. on another Mac")
+    s.add_argument("folder", help="parent folder holding the libraries, or with --root the library folder itself")
+    s.add_argument("--root", type=int, help="relocate only this library folder id (see `sfx roots`)")
+    s.set_defaults(fn=cmd_relocate)
     s = sub.add_parser("scan", help="index new and changed files in all library folders")
     s.set_defaults(fn=cmd_scan)
     s = sub.add_parser("search", help="search from the terminal")
