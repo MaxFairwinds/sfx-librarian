@@ -59,6 +59,20 @@ CREATE TABLE IF NOT EXISTS features (
     file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
     loudness REAL, peak REAL, brightness REAL, onset_count INTEGER
 );
+CREATE TABLE IF NOT EXISTS embeddings (
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    seg_start REAL NOT NULL,         -- -1 = whole-file vector, otherwise the window's start in seconds
+    model TEXT NOT NULL,
+    vec BLOB NOT NULL,               -- float32, unit length
+    PRIMARY KEY (file_id, seg_start, model)
+);
+CREATE TABLE IF NOT EXISTS embed_errors (
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    error TEXT,
+    PRIMARY KEY (file_id, model)
+);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS peaks (
     file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
     n INTEGER NOT NULL,

@@ -10,6 +10,12 @@ dependencies = [
     "numpy<2",
     "mutagen>=1.47",
     "soxr>=0.3.7",
+    # CLAP embeddings. Intel Macs stop at PyTorch 2.2 (the last release built for them);
+    # Apple silicon and everything else gets a current release.
+    "torch==2.2.2; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "torch>=2.6; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "transformers>=4.44,<4.50; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "transformers>=4.50,<5; sys_platform != 'darwin' or platform_machine != 'x86_64'",
 ]
 
 [project.scripts]

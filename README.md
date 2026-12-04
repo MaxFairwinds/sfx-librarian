@@ -65,6 +65,18 @@ The app starts the backend from `backend/.venv` in this checkout and stops it on
 
 Words are ANDed, the last word matches as a prefix, `"quoted phrases"` stay together, `-word` excludes. If nothing matches every word, results matching any word are shown. Favorites and previously used sounds rank slightly higher. Duplicates and files no longer on disk are hidden.
 
+## Search by meaning (CLAP)
+
+```sh
+cd backend
+uv run sfx embed              # embed every file that has no vector yet; safe to interrupt and re-run
+uv run sfx embed --limit 500  # or a batch at a time
+```
+
+Once some files are embedded, the search box matches by words and by meaning together (reciprocal-rank fusion), "More like this" (`S`) finds similar sounds, and with a waveform selection `S` finds sounds like the selection. Each file gets one vector; files over 30 seconds also get one per 10-second window, so a detail inside a long ambience can be found and playback starts at that spot. Favorites are embedded first. Files without a vector still appear through keyword search.
+
+Vectors are stored in `index.db`. Run the embed on the fastest Mac (Apple silicon uses the GPU) and copy `index.db` to the other one. The first run downloads the model (about 800 MB) from Hugging Face. Set `SFX_DEVICE=cpu` or `mps` to override the device.
+
 ## API
 
 `GET /search`, `GET /similar` (501 until embeddings exist), `GET /file/{id}`, `GET /file/{id}/audio`, `GET /file/{id}/peaks`, `GET /file/{id}/drag`, `POST /export-region`, `GET|POST /collections`, `PUT|DELETE /collections/{id}/files/{file_id}`, `GET /sources`, `PATCH /sources/{id}`, `POST /roots`, `POST /scan`, `GET /status`. Interactive docs at `/api-docs`.

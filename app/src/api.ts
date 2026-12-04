@@ -8,8 +8,9 @@ export interface Row {
   description: string | null; keywords: string | null; creator: string | null;
   source_id: number | null; library: string | null; commercial_use: number | null;
   fav: number; used: number; error: string | null;
+  match_start?: number | null; similarity?: number;
 }
-export interface SearchResult { total: number; mode: "browse" | "all" | "any" | "error"; results: Row[] }
+export interface SearchResult { total: number; mode: "browse" | "all" | "any" | "error" | "hybrid" | "similar"; results: Row[] }
 export interface Library {
   id: number; name: string; vendor: string | null; license_type: string | null;
   commercial_use: number | null; access_ends: string | null; notes: string | null; n: number;
@@ -20,6 +21,7 @@ export interface Facets {
   sample_rates: { v: number; n: number }[]; collections: Collection[];
 }
 export interface Status {
+  embeddings: { model: string | null; embedded: number; total: number; ready: boolean; loading: boolean; error: string | null };
   files: number; roots: { id: number; path: string; source: string }[]; drag_icon: string;
   scan: { running: boolean; phase: string | null; root: string | null; done: number; total: number; error: string | null };
 }
@@ -49,7 +51,10 @@ export const api = {
   exportRegion: (file_id: number, start: number, end: number) =>
     req<{ path: string }>("/export-region", json("POST", { file_id, start, end })),
   reveal: (id: number) => req(`/file/${id}/reveal`, json("POST")),
-  similar: (id: number) => req<SearchResult>(`/similar?file_id=${id}`),
+  similar: (id: number, commercial_only: boolean) =>
+    req<SearchResult>(`/similar?file_id=${id}&limit=200${commercial_only ? "&commercial_only=true" : ""}`),
+  similarRegion: (file_id: number, start: number, end: number, commercial_only: boolean) =>
+    req<SearchResult>("/similar-region", json("POST", { file_id, start, end, commercial_only, limit: 200 })),
   setInCollection: (collection: number, file: number, on: boolean) =>
     req(`/collections/${collection}/files/${file}`, json(on ? "PUT" : "DELETE")),
   createCollection: (name: string) => req<Collection>("/collections", json("POST", { name })),
