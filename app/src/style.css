@@ -51,6 +51,7 @@ kbd { background: var(--panel2); border: 1px solid var(--line); border-radius: 3
 .row { height: 26px; border-bottom: 1px solid rgba(255, 255, 255, 0.03); }
 .row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row:hover { background: var(--panel); }
+.row.picked { background: #2c2a26; }
 .row.sel { background: #3a3122; box-shadow: inset 2px 0 var(--accent); }
 .row .desc, .row .cat, .row .lib, .row .fmt { color: var(--muted); }
 .row .cat { font-size: 11.5px; }
@@ -102,3 +103,13 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
 .lib-add input { flex: 1; user-select: text; -webkit-user-select: text; }
 .chip { background: var(--accent); color: #1b1408; border-radius: 5px; padding: 3px 9px; max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip::after { content: "  ✕"; }
+.form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; margin: 10px 0; }
+.form label { display: grid; gap: 3px; color: var(--muted); font-size: 12px; }
+.form label.wide { grid-column: 1 / -1; }
+.form input, .form textarea { user-select: text; -webkit-user-select: text; width: 100%; }
+.form textarea { background: var(--panel2); border: 1px solid var(--line); border-radius: 5px; padding: 5px 7px; font: inherit; color: inherit; resize: vertical; outline: none; }
+.form textarea:focus { border-color: var(--accent); }
+button.primary { background: var(--accent); color: #1b1408; border-color: var(--accent); font-weight: 600; }
+dialog#edit { width: min(640px, 94vw); }
+.lib-add select { max-width: 260px; }
+#now-meta .used { color: var(--accent); }

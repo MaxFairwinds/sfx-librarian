@@ -88,18 +88,19 @@ def probe(path: str, size: int) -> dict:
         pass
 
     fn = ucs.parse_filename(stem)
-    cat_id = _first(ix.get("USER.CATID"), ix.get("CATID"), fn.get("cat_id"))
+    cat_id = _first(ix.get("USER.CATID"), ix.get("CATID"), tags.get("catid"), fn.get("cat_id"))
     cat_from_id = ucs.split_catid(cat_id) if cat_id else None
-    category = _first(ix.get("USER.CATEGORY"), ix.get("CATEGORY"), fn.get("category"),
-                      cat_from_id[0] if cat_from_id else None, info_tags.get("genre"), tags.get("genre"))
+    category = _first(ix.get("USER.CATEGORY"), ix.get("CATEGORY"), tags.get("genre") if tags.get("catid") else None,
+                      fn.get("category"), cat_from_id[0] if cat_from_id else None, info_tags.get("genre"),
+                      tags.get("genre"))
     description = _first(ix.get("USER.DESCRIPTION"), ix.get("DESCRIPTION"), ix.get("BWF_DESCRIPTION"),
                          bext.get("description"), info_tags.get("comment"), tags.get("description"),
                          tags.get("comment"))
     rec["meta"] = {
         "cat_id": cat_id,
         "category": category.upper() if category else None,
-        "subcategory": _first(ix.get("USER.SUBCATEGORY"), ix.get("SUBCATEGORY")),
-        "fx_name": _first(ix.get("USER.FXNAME"), ix.get("FXNAME"), fn.get("fx_name")),
+        "subcategory": _first(ix.get("USER.SUBCATEGORY"), ix.get("SUBCATEGORY"), tags.get("subcategory")),
+        "fx_name": _first(ix.get("USER.FXNAME"), ix.get("FXNAME"), tags.get("fxname"), fn.get("fx_name")),
         "description": description,
         "keywords": _first(ix.get("USER.KEYWORDS"), ix.get("KEYWORDS"), info_tags.get("keywords"),
                            tags.get("keywords")),

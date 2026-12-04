@@ -19,13 +19,16 @@ const els = {
   dragFile: $("drag-file"), reveal: $("btn-reveal"), nowName: $("now-name"), nowDesc: $("now-desc"),
   nowMeta: $("now-meta"), waveMsg: $("wave-msg"), menu: $("menu"), toast: $("toast"),
   scanStatus: $("scan-status"), mode: $<HTMLSelectElement>("f-mode"), similarChip: $("similar-chip"),
-  regionSimilar: $("btn-region-similar"), libraries: $<HTMLDialogElement>("libraries"), libTable: $("lib-table"),
+  regionSimilar: $("btn-region-similar"), edit: $<HTMLDialogElement>("edit"),
+  newCollection: $<HTMLInputElement>("new-collection"), libraries: $<HTMLDialogElement>("libraries"), libTable: $("lib-table"),
 };
 
 // ---------------------------------------------------------------- state
 let results: Row[] = [];
 let total = 0;
 let sel = -1;
+const picked = new Set<number>(); // row indexes selected together (always includes `sel` once something is selected)
+let renamingCollection: number | null = null;
 let collectionId: number | null = null;
 let facets: Facets = { categories: [], libraries: [], sample_rates: [], collections: [] };
 let current: Row | null = null;
@@ -86,6 +89,7 @@ async function runSearch() {
   results = res.results;
   total = res.total;
   sel = -1;
+  picked.clear();
   els.rows.scrollTop = 0;
   renderRows();
   const n = total.toLocaleString();
@@ -124,7 +128,7 @@ function showEmpty(msg: string) {
 
 function rowHtml(r: Row, i: number): string {
   const cat = [r.category, r.subcategory].filter(Boolean).join(" · ");
-  return `<div class="row${i === sel ? " sel" : ""}" data-i="${i}" draggable="true">
+  return `<div class="row${i === sel ? " sel" : ""}${picked.has(i) ? " picked" : ""}" data-i="${i}" draggable="true">
     <span class="star${r.fav ? " on" : ""}" data-star title="Favorite (F)">★</span>
     <span class="name" title="${esc(r.path)}">${esc(r.name)}</span>
     <span class="desc" title="${esc(r.description)}">${esc(r.description || r.keywords || "")}</span>
@@ -143,8 +147,24 @@ function rowEl(i: number) {
   return els.rows.querySelector<HTMLElement>(`.row[data-i="${i}"]`);
 }
 
-function select(i: number, play = els.auto.checked) {
+/** The rows an action applies to: everything picked, or just the current row. */
+function targets(): Row[] {
+  const idx = picked.size ? [...picked].sort((a, b) => a - b) : sel >= 0 ? [sel] : [];
+  return idx.map((i) => results[i]).filter(Boolean);
+}
+
+function paintPicked() {
+  els.rows.querySelectorAll(".row.picked").forEach((el) => el.classList.remove("picked"));
+  for (const i of picked) rowEl(i)?.classList.add("picked");
+}
+
+function select(i: number, play = els.auto.checked, how: "one" | "toggle" | "range" | "keep" = "one") {
   if (i < 0 || i >= results.length) return;
+  if (how === "one") { picked.clear(); picked.add(i); }
+  else if (how === "toggle") { if (picked.has(i) && picked.size > 1) picked.delete(i); else picked.add(i); }
+  else if (how === "range") { for (let k = Math.min(Math.max(sel, 0), i); k <= Math.max(sel, i); k++) picked.add(k); }
+  else picked.add(i);
+  paintPicked();
   rowEl(sel)?.classList.remove("sel");
   sel = i;
   const el = rowEl(i);
@@ -198,16 +218,25 @@ function loadSound(r: Row, play: boolean) {
   audio.loop = els.loop.checked;
   wave.set([], r.duration ?? 0);
   updateRegionUi(null);
+  renderNow(r);
+  els.dragFile.hidden = !inTauri;
+  els.reveal.hidden = false;
+  els.waveMsg.textContent = r.error ? `This file could not be read (${r.error}).` : "";
+  loadSoundMedia(r, play);
+}
+
+function renderNow(r: Row) {
   els.nowName.textContent = r.name;
   els.nowDesc.textContent = r.description || r.keywords || "";
   els.nowMeta.innerHTML = [
     r.cat_id && `<b>${esc(r.cat_id)}</b>`, esc([r.category, r.subcategory].filter(Boolean).join(" · ")),
     esc(fmtFormat(r)), fmtTime(r.duration),
     `<span class="lic ${licenseClass(r.commercial_use)}">${esc(r.library)} — ${licenseText(r.commercial_use)}</span>`,
+    r.used_in && `<span class="used">Used in ${esc(r.used_in)}</span>`,
   ].filter(Boolean).join("<span class='sep'>|</span>");
-  els.dragFile.hidden = !inTauri;
-  els.reveal.hidden = false;
-  els.waveMsg.textContent = r.error ? `This file could not be read (${r.error}).` : "";
+}
+
+function loadSoundMedia(r: Row, play: boolean) {
 
   peaksAbort?.abort();
   peaksAbort = new AbortController();
@@ -298,10 +327,18 @@ async function regionPathFor(r: Row, region: Region): Promise<string> {
   return path;
 }
 
-async function dragOut(getPath: () => Promise<string>) {
+function activeProject(): Collection | null {
+  return facets.collections.find((c) => c.id === collectionId && c.id !== FAVORITES) ?? null;
+}
+
+async function dragOut(getPaths: () => Promise<string[]>, rows: Row[]) {
   if (!inTauri) { toast("Dragging files out works in the Mac app, not in the browser."); return; }
   try {
-    await startDrag({ item: [await getPath()], icon: dragIcon, mode: "copy" });
+    await startDrag({ item: await getPaths(), icon: dragIcon, mode: "copy" }, (ev) => {
+      // Dropped while a project collection is open: record the use for the license audit.
+      const project = activeProject();
+      if (ev.result === "Dropped" && project) void markUsed(rows, project.name, true);
+    });
   } catch (e) {
     toast(`Drag failed: ${(e as Error).message ?? e}`);
   }
@@ -310,12 +347,15 @@ async function dragOut(getPath: () => Promise<string>) {
 els.rows.addEventListener("dragstart", (e) => {
   e.preventDefault(); // replace the web drag with a native file drag
   const row = (e.target as HTMLElement).closest<HTMLElement>(".row");
-  if (row) void dragOut(() => dragPathFor(results[+row.dataset.i!]));
+  if (!row) return;
+  const i = +row.dataset.i!;
+  const rows = picked.has(i) && picked.size > 1 ? targets() : [results[i]]; // dragging one of several picked rows takes them all
+  void dragOut(() => Promise.all(rows.map(dragPathFor)), rows);
 });
-els.dragFile.addEventListener("dragstart", (e) => { e.preventDefault(); if (current) { const r = current; void dragOut(() => dragPathFor(r)); } });
+els.dragFile.addEventListener("dragstart", (e) => { e.preventDefault(); if (current) { const r = current; void dragOut(async () => [await dragPathFor(r)], [r]); } });
 els.dragRegion.addEventListener("dragstart", (e) => {
   e.preventDefault();
-  if (current && wave.region) { const r = current, reg = wave.region; void dragOut(() => regionPathFor(r, reg)); }
+  if (current && wave.region) { const r = current, reg = wave.region; void dragOut(async () => [await regionPathFor(r, reg)], [r]); }
 });
 
 // ---------------------------------------------------------------- favorites, collections, menu
@@ -367,18 +407,42 @@ function showMenu(x: number, y: number, items: MenuItem[]) {
   };
 }
 
+async function markUsed(rows: Row[], project: string, used: boolean) {
+  try {
+    await api.setUsage(rows.map((r) => r.id), project, used);
+    for (const r of rows) {
+      const list = (r.used_in ? r.used_in.split(", ") : []).filter((p) => p !== project);
+      if (used) list.push(project);
+      r.used_in = list.join(", ") || null;
+      r.used = list.length ? 1 : 0;
+    }
+    toast(used ? `Marked ${rows.length === 1 ? "1 sound" : `${rows.length} sounds`} as used in ${project}` : `Removed the “used in ${project}” mark`);
+    const cur = current && rows.find((r) => r.id === current!.id);
+    if (cur) renderNow(cur);
+  } catch (e) { toast((e as Error).message); }
+}
+
 function openRowMenu(x: number, y: number, i: number) {
   const r = results[i];
+  const rows = targets();
+  const many = rows.length > 1 ? ` (${rows.length} sounds)` : "";
   const fail = (e: unknown) => toast((e as Error).message);
   const inCollection = collectionId !== null && collectionId !== FAVORITES ? collectionId : null;
+  const projects = facets.collections.filter((c) => c.id !== FAVORITES);
+  const all = (fn: (row: Row) => Promise<unknown>) => Promise.all(rows.map(fn));
   showMenu(x, y, [
     [r.fav ? "Remove from Favorites" : "Add to Favorites", () => void toggleFav(i)],
-    ...facets.collections.filter((c) => c.id !== FAVORITES).map((c: Collection): MenuItem => [`Add to “${c.name}”`, () => {
-      api.setInCollection(c.id, r.id, true).then(() => { void refreshFacets(); toast(`Added to ${c.name}`); }, fail);
+    ...projects.map((c: Collection): MenuItem => [`Add to “${c.name}”${many}`, () => {
+      all((row) => api.setInCollection(c.id, row.id, true)).then(() => { void refreshFacets(); toast(`Added to ${c.name}`); }, fail);
     }]),
-    ...(inCollection !== null ? [["Remove from this collection", () => {
-      api.setInCollection(inCollection, r.id, false).then(() => { void refreshFacets(); void runSearch(); }, fail);
+    ...(inCollection !== null ? [[`Remove from this collection${many}`, () => {
+      all((row) => api.setInCollection(inCollection, row.id, false)).then(() => { void refreshFacets(); void runSearch(); }, fail);
     }] as MenuItem] : []),
+    ...projects.map((c: Collection): MenuItem => {
+      const already = rows.every((row) => (row.used_in ?? "").split(", ").includes(c.name));
+      return [already ? `Remove “used in ${c.name}” mark${many}` : `Mark as used in “${c.name}”${many}`, () => void markUsed(rows, c.name, !already)];
+    }),
+    [`Edit details…${many}`, () => openEdit()],
     ["More like this", () => moreLikeThis(r)],
     ["Show in Finder", () => void api.reveal(r.id).catch(fail)],
     ["Copy file path", () => void navigator.clipboard.writeText(r.path).catch(fail)],
@@ -407,7 +471,7 @@ function renderLibraries() {
     facets.libraries.map((l) => `<div class="lt">
       <span title="${esc(l.name)}">${esc(l.name)}</span><span>${l.n.toLocaleString()}</span>
       ${field(l, "vendor")}${field(l, "license_type", "text", "e.g. perpetual, subscription")}
-      <select data-id="${l.id}" data-k="commercial_use" class="${licenseClass(l.commercial_use)}">
+      <select data-id="${l.id}" data-k="commercial_use" class="${l.expired ? "no" : licenseClass(l.commercial_use)}" title="${l.expired ? "Access has ended: treated as not cleared" : ""}">
         <option value=""${l.commercial_use === null ? " selected" : ""}>Not confirmed</option>
         <option value="1"${l.commercial_use === 1 ? " selected" : ""}>Yes</option>
         <option value="0"${l.commercial_use === 0 ? " selected" : ""}>No</option>
@@ -420,7 +484,8 @@ els.libTable.addEventListener("change", async (e) => {
   const k = t.dataset.k;
   if (!k) return;
   const value = k === "commercial_use" ? (t.value === "" ? null : t.value === "1") : t.value;
-  try { await api.patchSource(+t.dataset.id!, { [k]: value }); await refreshFacets(); void runSearch(); } catch (err) { toast((err as Error).message); }
+  const spread = $<HTMLInputElement>("lib-vendor").checked && k !== "vendor" && k !== "notes";
+  try { await api.patchSource(+t.dataset.id!, { [k]: value, apply_to_vendor: spread }); await refreshFacets(); void runSearch(); } catch (err) { toast((err as Error).message); }
 });
 
 let scanWasRunning = false;
@@ -467,13 +532,13 @@ els.rows.addEventListener("click", (e) => {
   if (!row) return;
   const i = +row.dataset.i!;
   if (t.hasAttribute("data-star")) void toggleFav(i);
-  else select(i);
+  else select(i, els.auto.checked && !e.metaKey && !e.shiftKey, e.metaKey ? "toggle" : e.shiftKey ? "range" : "one");
 });
 els.rows.addEventListener("contextmenu", (e) => {
   const row = (e.target as HTMLElement).closest<HTMLElement>(".row");
   if (!row) return;
   e.preventDefault();
-  select(+row.dataset.i!, false);
+  select(+row.dataset.i!, false, picked.has(+row.dataset.i!) ? "keep" : "one");
   openRowMenu(e.clientX, e.clientY, +row.dataset.i!);
 });
 els.rows.addEventListener("scroll", () => {
@@ -494,21 +559,104 @@ els.collections.addEventListener("contextmenu", (e) => {
   if (!id || id === FAVORITES) return;
   e.preventDefault();
   // Deleting a collection only removes the list; the sounds and their files are untouched.
-  showMenu(e.clientX, e.clientY, [[`Delete collection “${c!.querySelector("span")!.textContent}”`, async () => {
-    try {
-      await api.deleteCollection(id);
-      if (collectionId === id) collectionId = null;
-      await refreshFacets();
-      void runSearch();
-    } catch (err) { toast((err as Error).message); }
-  }]]);
+  const name = c!.querySelector("span")!.textContent ?? "";
+  const fail = (err: unknown) => toast((err as Error).message);
+  showMenu(e.clientX, e.clientY, [
+    ["Rename…", () => {
+      renamingCollection = id;
+      els.newCollection.value = name;
+      els.newCollection.placeholder = "New name, then Enter";
+      els.newCollection.focus();
+      els.newCollection.select();
+    }],
+    ["Mark all its sounds as used in this project", () => {
+      api.markCollectionUsed(id).then((r) => { toast(`${r.changed} sounds newly marked as used in ${r.project}`); void runSearch(); }, fail);
+    }],
+    ["Export license audit (CSV)", () => { api.exportAudit(name).then(() => toast("Audit exported; shown in Finder"), fail); }],
+    [`Delete collection “${name}”`, async () => {
+      try {
+        await api.deleteCollection(id);
+        if (collectionId === id) collectionId = null;
+        await refreshFacets();
+        void runSearch();
+      } catch (err) { fail(err); }
+    }],
+  ]);
 });
 $<HTMLInputElement>("new-collection").addEventListener("keydown", async (e) => {
   const input = e.target as HTMLInputElement;
-  if (e.key === "Escape") { input.value = ""; input.blur(); }
+  const reset = () => { input.value = ""; input.placeholder = "+ New collection"; renamingCollection = null; input.blur(); };
+  if (e.key === "Escape") { reset(); return; }
   if (e.key !== "Enter" || !input.value.trim()) return;
-  try { await api.createCollection(input.value); input.value = ""; input.blur(); await refreshFacets(); } catch (err) { toast((err as Error).message); }
+  try {
+    if (renamingCollection !== null) await api.renameCollection(renamingCollection, input.value);
+    else await api.createCollection(input.value);
+    reset();
+    await refreshFacets();
+  } catch (err) { toast((err as Error).message); }
 });
+els.newCollection.addEventListener("blur", () => {
+  if (renamingCollection !== null) { renamingCollection = null; els.newCollection.value = ""; els.newCollection.placeholder = "+ New collection"; }
+});
+
+// ---------------------------------------------------------------- edit details
+const EDIT_FIELDS = ["cat_id", "category", "subcategory", "fx_name", "description", "keywords", "creator"] as const;
+type EditField = (typeof EDIT_FIELDS)[number];
+let editing: Row[] = [];
+const editInput = (f: EditField) => els.edit.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[data-f="${f}"]`)!;
+
+function openEdit() {
+  editing = targets();
+  if (!editing.length) return;
+  const one = editing.length === 1 ? editing[0] : null;
+  $("edit-title").textContent = one ? "Edit details" : `Edit details of ${editing.length} sounds`;
+  $("edit-hint").textContent = one ? one.name : "Only the fields you fill in are changed; the rest keep their own values.";
+  for (const f of EDIT_FIELDS) {
+    const input = editInput(f);
+    input.value = one ? one[f] ?? "" : "";
+    input.placeholder = one ? "" : "(unchanged)";
+  }
+  $("cat-list").innerHTML = facets.categories.map((c) => `<option value="${esc(c.name)}"></option>`).join("");
+  els.edit.showModal();
+}
+
+async function saveEdit(writeIntoFiles: boolean) {
+  const one = editing.length === 1 ? editing[0] : null;
+  const fields: Record<string, string> = {};
+  for (const f of EDIT_FIELDS) {
+    const v = editInput(f).value.trim();
+    // One sound: send what changed (emptying a field clears it). Several: send only what was filled in.
+    if (one ? v !== (one[f] ?? "") : v !== "") fields[f] = v;
+  }
+  const ids = editing.map((r) => r.id);
+  try {
+    if (Object.keys(fields).length) {
+      await api.editMetadata(ids, fields);
+      for (const r of editing) {
+        for (const [k, v] of Object.entries(fields)) r[k as EditField] = (k === "category" ? v.toUpperCase() : v) || null;
+        r.user_edited = 1;
+      }
+    }
+    els.edit.close();
+    renderRows();
+    const cur = current && editing.find((r) => r.id === current!.id);
+    if (cur) renderNow(cur);
+    if (writeIntoFiles) {
+      toast(`Writing into ${ids.length === 1 ? "the file" : `${ids.length} files`}…`);
+      const { results: res } = await api.writeBack(ids);
+      const count = (s: string) => res.filter((x) => x.status === s).length;
+      const problem = res.find((x) => x.status === "skipped" || x.status === "failed");
+      toast([`${count("written")} written`, count("already up to date") && `${count("already up to date")} already up to date`,
+        problem && `${count("skipped") + count("failed")} not written (${problem.name}: ${problem.detail})`].filter(Boolean).join(", "));
+    } else if (Object.keys(fields).length) {
+      toast(`Saved ${ids.length === 1 ? "1 sound" : `${ids.length} sounds`}`);
+    }
+    void refreshFacets();
+  } catch (e) { toast((e as Error).message); }
+}
+$("edit-cancel").addEventListener("click", () => els.edit.close());
+$("edit-save").addEventListener("click", () => void saveEdit(false));
+$("edit-save-write").addEventListener("click", () => void saveEdit(true));
 
 els.play.addEventListener("click", togglePlay);
 els.loop.addEventListener("change", () => updateRegionUi(wave.region));
@@ -518,7 +666,14 @@ els.rate.addEventListener("input", applyRate);
 els.rate.addEventListener("dblclick", () => { els.rate.value = "1"; applyRate(); });
 els.reveal.addEventListener("click", () => { if (current) void api.reveal(current.id).catch((e) => toast(e.message)); });
 
-$("btn-libraries").addEventListener("click", () => { renderLibraries(); els.libraries.showModal(); });
+$("btn-libraries").addEventListener("click", () => {
+  renderLibraries();
+  fillSelect($<HTMLSelectElement>("audit-project"), "All projects", facets.collections.filter((c) => c.id !== FAVORITES).map((c) => [c.name, c.name]));
+  els.libraries.showModal();
+});
+$("audit-export").addEventListener("click", () => {
+  api.exportAudit($<HTMLSelectElement>("audit-project").value || null).then(() => toast("Audit exported; shown in Finder"), (e) => toast(e.message));
+});
 $("lib-close").addEventListener("click", () => els.libraries.close());
 $("lib-add").addEventListener("click", async () => {
   const input = $<HTMLInputElement>("lib-path");
@@ -528,7 +683,7 @@ $("lib-add").addEventListener("click", async () => {
 $("lib-scan").addEventListener("click", async () => { await api.scan(); scanWasRunning = true; void pollStatus(); });
 
 document.addEventListener("keydown", (e) => {
-  if (e.metaKey || e.ctrlKey || e.altKey || els.libraries.open) return;
+  if (e.metaKey || e.ctrlKey || e.altKey || els.libraries.open || els.edit.open) return;
   const t = e.target as HTMLElement;
   const inSearch = t === els.q;
   const typing = !inSearch && (t.tagName === "INPUT" && (t as HTMLInputElement).type !== "range" && (t as HTMLInputElement).type !== "checkbox" || t.tagName === "SELECT");
@@ -548,6 +703,7 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === " ") { e.preventDefault(); togglePlay(); }
   else if (e.key === "Enter") { if (sel >= 0) { e.preventDefault(); void playFrom(wave.region?.start ?? 0); } }
   else if (k === "f") void toggleFav(sel);
+  else if (k === "e") { if (sel >= 0) { e.preventDefault(); openEdit(); } }
   else if (k === "s") { if (wave.region && current) likeSelection(); else if (results[sel]) moreLikeThis(results[sel]); }
   else if (k === "l") { els.loop.checked = !els.loop.checked; updateRegionUi(wave.region); }
   else if (k === "m") { els.mono.checked = !els.mono.checked; els.mono.dispatchEvent(new Event("change")); }

@@ -1,5 +1,6 @@
 // The backend serves the built UI itself on its own port; from Vite or the Tauri shell we call it cross-origin.
-export const API = location.port === "47810" ? "" : "http://127.0.0.1:47810";
+// (Vite dev server is port 1420; the Tauri window is not http at all.)
+export const API = location.protocol.startsWith("http") && location.port !== "1420" ? "" : "http://127.0.0.1:47810";
 
 export interface Row {
   id: number; path: string; name: string; ext: string;
@@ -8,12 +9,12 @@ export interface Row {
   description: string | null; keywords: string | null; creator: string | null;
   source_id: number | null; library: string | null; commercial_use: number | null;
   fav: number; used: number; error: string | null;
-  match_start?: number | null; similarity?: number;
+  match_start?: number | null; similarity?: number; user_edited?: number | null; used_in?: string | null;
 }
 export interface SearchResult { total: number; mode: "browse" | "all" | "any" | "error" | "hybrid" | "similar"; results: Row[] }
 export interface Library {
   id: number; name: string; vendor: string | null; license_type: string | null;
-  commercial_use: number | null; access_ends: string | null; notes: string | null; n: number;
+  commercial_use: number | null; access_ends: string | null; notes: string | null; n: number; expired: number | null;
 }
 export interface Collection { id: number; name: string; n: number }
 export interface Facets {
@@ -60,6 +61,13 @@ export const api = {
   createCollection: (name: string) => req<Collection>("/collections", json("POST", { name })),
   deleteCollection: (id: number) => req(`/collections/${id}`, json("DELETE")),
   patchSource: (id: number, patch: Record<string, unknown>) => req(`/sources/${id}`, json("PATCH", patch)),
+  renameCollection: (id: number, name: string) => req(`/collections/${id}`, json("PATCH", { name })),
+  markCollectionUsed: (id: number) => req<{ changed: number; project: string }>(`/collections/${id}/mark-used`, json("POST")),
+  editMetadata: (ids: number[], fields: Record<string, string>) => req<{ updated: number }>("/metadata", json("PATCH", { ids, fields })),
+  writeBack: (ids: number[]) =>
+    req<{ results: { id: number; name: string; status: string; detail?: string }[] }>("/write-back", json("POST", { ids })),
+  setUsage: (ids: number[], project: string, used = true) => req<{ changed: number }>("/usage", json("POST", { ids, project, used })),
+  exportAudit: (project: string | null) => req<{ path: string }>("/audit/export", json("POST", { project })),
   addRoot: (path: string) => req<{ id: number }>("/roots", json("POST", { path })),
   scan: () => req("/scan", json("POST")),
   audioUrl: (id: number) => `${API}/file/${id}/audio`,

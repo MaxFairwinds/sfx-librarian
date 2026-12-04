@@ -8,13 +8,18 @@ from dataclasses import dataclass
 
 from .db import FAVORITES_ID
 
+# A license counts as cleared only if it is marked Yes and has not run out (same rule as curate.LICENSE_SQL).
+LICENSE_SQL = """CASE WHEN s.commercial_use = 1 AND s.access_ends IS NOT NULL AND s.access_ends != ''
+                           AND s.access_ends < date('now') THEN 0 ELSE s.commercial_use END"""
+
 # bm25 column weights: name, fx_name, description, keywords, category, library, folders
 _WEIGHTS = "10.0, 8.0, 4.0, 4.0, 3.0, 1.0, 2.0"
 
 _SELECT = f"""
 SELECT f.id, f.path, f.name, f.ext, f.duration, f.sample_rate, f.bit_depth, f.channels, f.missing, f.error,
        m.cat_id, m.category, m.subcategory, m.fx_name, m.description, m.keywords, m.creator,
-       s.id AS source_id, s.name AS library, s.commercial_use,
+       s.id AS source_id, s.name AS library, {LICENSE_SQL} AS commercial_use, m.user_edited,
+       (SELECT group_concat(u.project, ', ') FROM usage u WHERE u.file_id = f.id) AS used_in,
        EXISTS (SELECT 1 FROM collection_items ci WHERE ci.file_id = f.id AND ci.collection_id = {FAVORITES_ID}) AS fav,
        EXISTS (SELECT 1 FROM usage u WHERE u.file_id = f.id) AS used
 """
@@ -42,7 +47,7 @@ class Filters:
         if self.source_id is not None:
             where.append("f.source_id = ?"); args.append(self.source_id)
         if self.commercial_only:
-            where.append("s.commercial_use = 1")
+            where.append(f"{LICENSE_SQL} = 1")
         if self.min_duration is not None:
             where.append("f.duration >= ?"); args.append(self.min_duration)
         if self.max_duration is not None:
@@ -140,18 +145,38 @@ def rows_by_id(conn: sqlite3.Connection, ids: list[int]) -> dict[int, dict]:
 RRF_K = 60
 POOL = 200  # how deep each ranked list goes into the fusion
 
+# CLAP always returns its "closest" sounds, even when nothing in the library is close.
+# Measured on this library: a description scores about 0.35 against its own sound
+# (middle 50%: 0.26-0.42) and about 0.04 against an unrelated one (95% below 0.33).
+# A match must clear the floor and also stay within a margin of the best match.
+TEXT_FLOOR, TEXT_MARGIN = 0.20, 0.15        # meaning-only search
+HYBRID_FLOOR, HYBRID_MARGIN = 0.25, 0.12    # stricter when keyword hits are mixed in
+AUDIO_FLOOR, AUDIO_MARGIN = 0.45, 0.35      # sound-to-sound similarity runs higher
+# Sounds that contain the typed words lead; sound-alikes found only by meaning start
+# about twenty places down unless they match the words too (then they rise to the top).
+VECTOR_WEIGHT = 0.75
+
+
+def relevant(hits: list, floor: float, margin: float) -> list:
+    if not hits:
+        return hits
+    cut = max(floor, hits[0][1] - margin)
+    return [h for h in hits if h[1] >= cut]
+
 
 def hybrid(conn: sqlite3.Connection, q: str, filters: Filters, limit: int, offset: int, index, qvec) -> dict:
     """Keyword and CLAP results merged by reciprocal-rank fusion: a sound scores 1/(60+rank)
     in each list it appears in, so exact names and good-sounding matches both rise."""
     kw = search(conn, q, filters, POOL, 0)
-    vec = index.search(qvec, allowed_ids(conn, filters), POOL)
+    vec = relevant(index.search(qvec, allowed_ids(conn, filters), POOL), HYBRID_FLOOR, HYBRID_MARGIN)
+    if not vec:
+        return search(conn, q, filters, limit, offset)
     score: dict[int, float] = {}
     for rank, r in enumerate(kw["results"] if kw["mode"] == "all" else []):
         score[r["id"]] = score.get(r["id"], 0.0) + 1.0 / (RRF_K + rank + 1)
     seg: dict[int, float | None] = {}
     for rank, (fid, _s, start) in enumerate(vec):
-        score[fid] = score.get(fid, 0.0) + 1.0 / (RRF_K + rank + 1)
+        score[fid] = score.get(fid, 0.0) + VECTOR_WEIGHT / (RRF_K + rank + 1)
         seg[fid] = start
     rows = rows_by_id(conn, list(score))
     ranked = sorted(rows.values(), key=lambda r: -score[r["id"]] * (1.0 + 0.05 * r["fav"] + 0.03 * r["used"]))
@@ -161,8 +186,10 @@ def hybrid(conn: sqlite3.Connection, q: str, filters: Filters, limit: int, offse
             "results": ranked[offset:offset + limit]}
 
 
-def by_vector(conn: sqlite3.Connection, qvec, filters: Filters, limit: int, index, exclude: int | None = None) -> dict:
+def by_vector(conn: sqlite3.Connection, qvec, filters: Filters, limit: int, index, exclude: int | None = None,
+              audio_query: bool = False) -> dict:
     hits = index.search(qvec, allowed_ids(conn, filters), limit, exclude)
+    hits = relevant(hits, *((AUDIO_FLOOR, AUDIO_MARGIN) if audio_query else (TEXT_FLOOR, TEXT_MARGIN)))
     rows = rows_by_id(conn, [h[0] for h in hits])
     out = []
     for fid, s, start in hits:
@@ -179,6 +206,7 @@ def facets(conn: sqlite3.Connection) -> dict:
             WHERE {live} AND m.category IS NOT NULL GROUP BY m.category ORDER BY m.category""").fetchall()
     libs = conn.execute(
         f"""SELECT s.id, s.name, s.vendor, s.license_type, s.commercial_use, s.access_ends, s.notes,
+                   (s.commercial_use = 1 AND {LICENSE_SQL} = 0) AS expired,
                    (SELECT count(*) FROM files f WHERE f.source_id = s.id AND {live}) AS n
             FROM sources s ORDER BY s.name COLLATE NOCASE""").fetchall()
     rates = conn.execute(

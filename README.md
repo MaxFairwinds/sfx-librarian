@@ -1,6 +1,6 @@
 # SFX Library Manager
 
-Local Mac app that indexes SFX libraries, searches them, previews with a waveform, and drags files or regions into Logic. Built from the build outline of Dec 3, 2026; this is Milestone 1 (find and drag).
+Local Mac app that indexes SFX libraries, searches them, previews with a waveform, and drags files or regions into Logic. Built from the build outline of Dec 3, 2026; Milestones 1 to 3 are built (find and drag, search by meaning, curate); Milestone 4 (spotting) is not.
 
 ## Layout
 
@@ -77,9 +77,23 @@ Once some files are embedded, the search box matches by words and by meaning tog
 
 Vectors are stored in `index.db`. Run the embed on the fastest Mac (Apple silicon uses the GPU) and copy `index.db` to the other one. The first run downloads the model (about 800 MB) from Hugging Face. Set `SFX_DEVICE=cpu` or `mps` to override the device.
 
+## Curating
+
+- **Edit details:** select one or several sounds (⌘-click, ⇧-click) and press `E`. Edits live in the index and are never overwritten by a re-scan.
+- **Write into file:** "Save and write into file" in the edit dialog, or from the terminal:
+
+  ```sh
+  uv run sfx write-back            # lists what would be written for every edited file; changes nothing
+  uv run sfx write-back --apply    # writes it
+  ```
+
+  WAV files get the details in iXML (`USER` block, the layout UCS tools read) and the broadcast description; FLAC files get tags. A WAV is rewritten beside the original, its audio is compared byte-for-byte, and only then does it replace the original. Files that cannot be handled safely (RF64, malformed chunks or iXML) are skipped and left untouched. Fields are added or updated, never removed.
+- **Licenses:** set license type, commercial use and an access end date per library in the Libraries dialog; one change can be applied to every library from the same vendor. A library whose access end date has passed stops counting as cleared.
+- **Usage and audit:** collections double as projects. Dropping a sound into Logic while a project collection is open records the use; so does "Mark as used in…" in the right-click menu, or "Mark all its sounds as used" on the collection. `uv run sfx audit [--project NAME] [--csv]`, or Export CSV in the Libraries dialog, lists every recorded use with its license status, problems first.
+
 ## API
 
-`GET /search`, `GET /similar` (501 until embeddings exist), `GET /file/{id}`, `GET /file/{id}/audio`, `GET /file/{id}/peaks`, `GET /file/{id}/drag`, `POST /export-region`, `GET|POST /collections`, `PUT|DELETE /collections/{id}/files/{file_id}`, `GET /sources`, `PATCH /sources/{id}`, `POST /roots`, `POST /scan`, `GET /status`. Interactive docs at `/api-docs`.
+`GET /search`, `GET /similar`, `GET /file/{id}`, `GET /file/{id}/audio`, `GET /file/{id}/peaks`, `GET /file/{id}/drag`, `POST /export-region`, `GET|POST /collections`, `PUT|DELETE /collections/{id}/files/{file_id}`, `POST /similar-region`, `PATCH /metadata`, `POST /write-back`, `POST /usage`, `GET /audit`, `POST /audit/export`, `PATCH /collections/{id}`, `POST /collections/{id}/mark-used`, `GET /sources`, `PATCH /sources/{id}`, `POST /roots`, `POST /scan`, `GET /status`. Interactive docs at `/api-docs`.
 
 ## Notes
 

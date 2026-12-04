@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SFX Library</title>
+    <link rel="icon" href="data:," />
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
@@ -51,6 +52,8 @@
         <div><kbd>space</kbd> play / pause</div>
         <div><kbd>F</kbd> favorite</div>
         <div><kbd>S</kbd> more like this</div>
+        <div><kbd>E</kbd> edit details</div>
+        <div><kbd>⌘</kbd>/<kbd>⇧</kbd> click: select several</div>
         <div><kbd>L</kbd> loop · <kbd>M</kbd> mono</div>
         <div><kbd>esc</kbd> clear selection</div>
       </div>
@@ -95,11 +98,36 @@
     <dialog id="libraries">
       <div class="dlg-head"><h2>Libraries and licenses</h2><button id="lib-close" class="ghost">Close</button></div>
       <p class="hint">One row per library folder. “Cleared only” search and the spotting pipeline use the Commercial use column; libraries start as not confirmed.</p>
+      <label class="check"><input id="lib-vendor" type="checkbox" /> Apply license changes to every library from the same vendor</label>
       <div id="lib-table"></div>
       <div class="lib-add">
         <input id="lib-path" type="text" placeholder="/path/to/a/library/folder" spellcheck="false" />
         <button id="lib-add">Add folder</button>
         <button id="lib-scan">Scan for new files</button>
+      </div>
+      <div class="lib-add">
+        <span class="hint" style="margin:0;align-self:center">License audit of sounds marked as used:</span>
+        <select id="audit-project"></select>
+        <button id="audit-export">Export CSV</button>
+      </div>
+    </dialog>
+    <dialog id="edit">
+      <div class="dlg-head"><h2 id="edit-title">Edit details</h2><button id="edit-cancel" class="ghost">Cancel</button></div>
+      <p class="hint" id="edit-hint"></p>
+      <div class="form">
+        <label>CatID <input data-f="cat_id" type="text" spellcheck="false" /></label>
+        <label>Category <input data-f="category" type="text" list="cat-list" spellcheck="false" /></label>
+        <label>Subcategory <input data-f="subcategory" type="text" spellcheck="false" /></label>
+        <label>FX name <input data-f="fx_name" type="text" /></label>
+        <label class="wide">Description <textarea data-f="description" rows="3"></textarea></label>
+        <label class="wide">Keywords <input data-f="keywords" type="text" /></label>
+        <label>Creator <input data-f="creator" type="text" /></label>
+      </div>
+      <datalist id="cat-list"></datalist>
+      <p class="hint">“Save” changes the index only. “Save and write into file” also stores these details inside the audio file (WAV and FLAC) so other tools see them; the audio itself is checked to be unchanged before the original is replaced.</p>
+      <div class="lib-add" style="justify-content:flex-end">
+        <button id="edit-save-write">Save and write into file</button>
+        <button id="edit-save" class="primary">Save</button>
       </div>
     </dialog>
     <script type="module" src="/src/main.ts"></script>
