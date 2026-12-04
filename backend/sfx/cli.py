@@ -155,6 +155,15 @@ def cmd_stats(a):
             print(f"{r['n']:>7}  {r['name']}  ({lic})")
 
 
+def cmd_spot(a):
+    from . import spot
+
+    sys.exit(spot.run(a.video, out=a.out, screenplay=a.screenplay, shot_list=a.shot_list, cues_file=a.cues,
+                      candidates=a.candidates, include_unconfirmed=a.include_unconfirmed, start_tc=a.start_tc,
+                      per_shot=a.frames_per_shot, model=a.model, collection=a.collection,
+                      copy_files=not a.no_files, redo=a.redo, shots_only=a.shots_only))
+
+
 def cmd_serve(a):
     import uvicorn
 
@@ -192,6 +201,23 @@ def main():
     s.add_argument("query", nargs="+"); s.add_argument("--limit", type=int, default=20)
     s.add_argument("--commercial", action="store_true"); s.set_defaults(fn=cmd_search)
     s = sub.add_parser("stats", help="index totals per library"); s.set_defaults(fn=cmd_stats)
+    s = sub.add_parser("spot", help="video in, cue sheet with library candidates per cue out")
+    s.add_argument("video")
+    s.add_argument("--screenplay", help="text file; sent to the vision model as context")
+    s.add_argument("--shot-list", help="text file; sent to the vision model as context")
+    s.add_argument("--cues", help="JSON file of cues to search for, instead of describing the video")
+    s.add_argument("--out", help="output folder; default data/spotting/<video name>")
+    s.add_argument("--candidates", type=int, default=5, help="candidates per cue (default 5)")
+    s.add_argument("--include-unconfirmed", action="store_true",
+                   help="also offer sounds from libraries not confirmed for commercial use")
+    s.add_argument("--start-tc", help="timecode of the first frame, e.g. 01:00:00:00; default is the video's own, or zero")
+    s.add_argument("--frames-per-shot", type=int, default=3)
+    s.add_argument("--model", default="claude-opus-5-5", help="vision model that describes the shots")
+    s.add_argument("--collection", help="also put every candidate in this collection, to audition in the app")
+    s.add_argument("--no-files", action="store_true", help="do not copy candidate sounds into the output folder")
+    s.add_argument("--shots-only", action="store_true", help="stop after the shot breakdown; sends nothing anywhere")
+    s.add_argument("--redo", action="store_true", help="ignore the shots and cues saved by an earlier run")
+    s.set_defaults(fn=cmd_spot)
     s = sub.add_parser("serve", help="run the local API (and the UI, once built)")
     s.add_argument("--port", type=int, default=config.PORT); s.add_argument("--quiet", action="store_true")
     s.set_defaults(fn=cmd_serve)
