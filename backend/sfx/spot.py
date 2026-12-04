@@ -248,7 +248,7 @@ def write_outputs(out: Path, sheet: dict) -> None:
 
 
 def run(path: str, out: str | None = None, screenplay: str | None = None, shot_list: str | None = None,
-        cues_file: str | None = None, candidates: int = 5, include_unconfirmed: bool = False,
+        cues_file: str | None = None, candidates: int = 5, cleared_only: bool = False,
         start_tc: str | None = None, per_shot: int = 3, model: str = describe.DEFAULT_MODEL,
         collection: str | None = None, copy_files: bool = True, redo: bool = False, shots_only: bool = False,
         port: int = config.PORT, log=print) -> int:
@@ -317,11 +317,8 @@ def run(path: str, out: str | None = None, screenplay: str | None = None, shot_l
             log("The app that is running started before this update. Quit and reopen it, then run this again.")
             return 3
         semantic = api.wait_for_model(log)
-        cleared_only = not include_unconfirmed
         if cleared_only and api.get("/search", q="", commercial_only="true", limit=1)["total"] == 0:
-            log("\nNo library is marked as cleared for commercial use, so no candidates can be offered.\n"
-                "Confirm licenses in the app's Libraries dialog, or pass --include-unconfirmed to see\n"
-                "candidates from every library (each is labelled with its license status).\n")
+            log("\nNo library is marked as cleared for commercial use, so --cleared-only leaves no candidates.\n")
         folder = out_dir / "candidates"
         if copy_files:
             shutil.rmtree(folder, ignore_errors=True)
