@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import audio, config, db, ingest, vectors
+from . import audio, config, curate, db, ingest, vectors
 from . import search as searchmod
 
 app = FastAPI(title="SFX Library Manager", docs_url="/api-docs")
@@ -96,7 +96,7 @@ def similar(file_id: int, category: str | None = None, source_id: int | None = N
         qvec = vindex.vector(file_id)
         if qvec is None:
             raise HTTPException(409, "This sound has no embedding yet. Run `sfx embed` to build them.")
-        return searchmod.by_vector(c, qvec, f, max(1, min(limit, 500)), vindex, exclude=file_id)
+        return searchmod.by_vector(c, qvec, f, max(1, min(limit, 500)), vindex, exclude=file_id, audio_query=True)
 
 
 class RegionQuery(BaseModel):
@@ -120,7 +120,7 @@ def similar_region(r: RegionQuery):
         except ValueError as e:
             raise HTTPException(400, str(e))
         return searchmod.by_vector(c, qvec, searchmod.Filters(commercial_only=r.commercial_only),
-                                   max(1, min(r.limit, 500)), vindex, exclude=r.file_id)
+                                   max(1, min(r.limit, 500)), vindex, exclude=r.file_id, audio_query=True)
 
 
 @app.get("/facets")
@@ -135,8 +135,9 @@ def facets():
 def file_detail(file_id: int):
     with conn() as c:
         row = c.execute(
-            """SELECT f.*, m.cat_id, m.category, m.subcategory, m.fx_name, m.description, m.keywords, m.creator,
-                      m.library AS embedded_library, s.name AS library, s.vendor, s.license_type, s.commercial_use
+            f"""SELECT f.*, m.cat_id, m.category, m.subcategory, m.fx_name, m.description, m.keywords, m.creator,
+                      m.user_edited, m.library AS embedded_library, s.name AS library, s.vendor, s.license_type,
+                      s.access_ends, {searchmod.LICENSE_SQL} AS commercial_use
                FROM files f LEFT JOIN metadata m ON m.file_id = f.id LEFT JOIN sources s ON s.id = f.source_id
                WHERE f.id = ?""", (file_id,)).fetchone()
         if not row:
@@ -144,6 +145,8 @@ def file_detail(file_id: int):
         out = dict(row)
         out["collections"] = [r[0] for r in c.execute(
             "SELECT collection_id FROM collection_items WHERE file_id = ?", (file_id,))]
+        out["used_in"] = [dict(r) for r in c.execute(
+            "SELECT project, date FROM usage WHERE file_id = ? ORDER BY date", (file_id,))]
         return out
 
 
@@ -241,6 +244,30 @@ def create_collection(body: NewCollection):
         return dict(c.execute("SELECT id, name FROM collections WHERE name = ?", (name,)).fetchone())
 
 
+@app.patch("/collections/{collection_id}")
+def rename_collection(collection_id: int, body: NewCollection):
+    name = body.name.strip()
+    if collection_id == db.FAVORITES_ID or not name:
+        raise HTTPException(400, "cannot rename")
+    with conn() as c:
+        if c.execute("SELECT 1 FROM collections WHERE name = ? AND id != ?", (name, collection_id)).fetchone():
+            raise HTTPException(409, "a collection with that name exists")
+        c.execute("UPDATE collections SET name = ? WHERE id = ?", (name, collection_id))
+        c.commit()
+    return {"ok": True}
+
+
+@app.post("/collections/{collection_id}/mark-used")
+def collection_mark_used(collection_id: int):
+    """Record every sound in the collection as used in the project named after it."""
+    with conn() as c:
+        col = c.execute("SELECT name FROM collections WHERE id = ?", (collection_id,)).fetchone()
+        if not col:
+            raise HTTPException(404, "no such collection")
+        ids = [r[0] for r in c.execute("SELECT file_id FROM collection_items WHERE collection_id = ?", (collection_id,))]
+        return {"changed": curate.mark_used(c, ids, col["name"]) if ids else 0, "project": col["name"]}
+
+
 @app.delete("/collections/{collection_id}")
 def delete_collection(collection_id: int):
     if collection_id == db.FAVORITES_ID:
@@ -281,6 +308,7 @@ def collection_remove(collection_id: int, file_id: int):
 # --- sources / licenses -----------------------------------------------------------
 
 class SourcePatch(BaseModel):
+    apply_to_vendor: bool = False   # also apply this change to every library with the same vendor
     vendor: str | None = None
     license_type: str | None = None
     commercial_use: bool | None = None
@@ -297,15 +325,86 @@ def sources():
 @app.patch("/sources/{source_id}")
 def patch_source(source_id: int, body: SourcePatch):
     fields = body.model_dump(exclude_unset=True)
+    spread = fields.pop("apply_to_vendor", False)
     with conn() as c:
-        if not c.execute("SELECT 1 FROM sources WHERE id = ?", (source_id,)).fetchone():
+        row = c.execute("SELECT vendor FROM sources WHERE id = ?", (source_id,)).fetchone()
+        if not row:
             raise HTTPException(404, "no such source")
+        ids = [source_id]
+        if spread and row["vendor"] and "vendor" not in fields:
+            ids = [r[0] for r in c.execute("SELECT id FROM sources WHERE vendor = ?", (row["vendor"],))]
         for k, v in fields.items():
             if isinstance(v, str) and not v.strip():
                 v = None
-            c.execute(f"UPDATE sources SET {k} = ? WHERE id = ?", (v, source_id))  # k is a model field name
+            c.executemany(f"UPDATE sources SET {k} = ? WHERE id = ?", [(v, i) for i in ids])  # k is a model field name
         c.commit()
-    return {"ok": True}
+    return {"ok": True, "updated": len(ids)}
+
+
+# --- curate: metadata, write-back, usage, audit ---------------------------------------
+
+class MetadataPatch(BaseModel):
+    ids: list[int]
+    fields: dict[str, str | None]
+
+
+@app.patch("/metadata")
+def patch_metadata(body: MetadataPatch):
+    """Edit metadata in the index for one or many files. Only the fields given are changed."""
+    unknown = set(body.fields) - set(curate.EDITABLE)
+    if unknown:
+        raise HTTPException(400, f"not editable: {', '.join(sorted(unknown))}")
+    with conn() as c:
+        return {"updated": curate.edit_metadata(c, body.ids[:5000], body.fields)}
+
+
+class WriteBack(BaseModel):
+    ids: list[int]
+    dry_run: bool = False
+
+
+@app.post("/write-back")
+def write_back(body: WriteBack):
+    """Write the indexed metadata into the audio files themselves (WAV and FLAC)."""
+    if len(body.ids) > 500:
+        raise HTTPException(400, "at most 500 files per request")
+    with conn() as c:
+        return {"results": curate.write_back(c, body.ids, body.dry_run)}
+
+
+class Usage(BaseModel):
+    ids: list[int]
+    project: str
+    used: bool = True
+
+
+@app.post("/usage")
+def set_usage(body: Usage):
+    """Record (or remove the record) that sounds were used in a project, for license audits."""
+    with conn() as c:
+        try:
+            return {"changed": curate.mark_used(c, body.ids, body.project, body.used)}
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+
+@app.get("/audit")
+def audit(project: str | None = None):
+    with conn() as c:
+        return {"rows": curate.audit(c, project)}
+
+
+class AuditExport(BaseModel):
+    project: str | None = None
+
+
+@app.post("/audit/export")
+def audit_export(body: AuditExport):
+    """Write the audit as a CSV and show it in Finder."""
+    with conn() as c:
+        path = curate.export_audit(c, body.project)
+    subprocess.Popen(["open", "-R", path])
+    return {"path": path}
 
 
 # --- scan / status ------------------------------------------------------------------

@@ -22,6 +22,10 @@ def add_root(conn: sqlite3.Connection, path: str, name: str | None = None, vendo
     if row:
         return row["id"]
     name = name or os.path.basename(path)
+    if vendor is None:
+        from .curate import guess_vendor
+
+        vendor = guess_vendor(name)
     conn.execute("INSERT OR IGNORE INTO sources (name, vendor) VALUES (?, ?)", (name, vendor))
     source_id = conn.execute("SELECT id FROM sources WHERE name = ?", (name,)).fetchone()["id"]
     cur = conn.execute("INSERT INTO roots (path, source_id) VALUES (?, ?)", (path, source_id))

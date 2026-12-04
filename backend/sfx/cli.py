@@ -100,6 +100,38 @@ def cmd_embed(a):
     print(", ".join(f"{k} {v}" for k, v in t.items()))
 
 
+def cmd_write_back(a):
+    from . import curate
+
+    with db.connect() as conn:
+        ids = a.ids or [r[0] for r in conn.execute(
+            "SELECT m.file_id FROM metadata m JOIN files f ON f.id = m.file_id WHERE m.user_edited = 1 AND f.missing = 0")]
+        results = curate.write_back(conn, ids, dry_run=not a.apply)
+    for r in results:
+        if r["status"] != "already up to date":
+            print(f"{r['status']:<12} {r['name']}" + (f"  ({r['detail']})" if r.get("detail") else ""))
+    tally = {}
+    for r in results:
+        tally[r["status"]] = tally.get(r["status"], 0) + 1
+    print(", ".join(f"{v} {k}" for k, v in tally.items()) or "nothing to do")
+    if not a.apply:
+        print("Nothing was changed. Add --apply to write the tags into the files.")
+
+
+def cmd_audit(a):
+    from . import curate
+
+    with db.connect() as conn:
+        if a.csv:
+            print(curate.export_audit(conn, a.project))
+            return
+        rows = curate.audit(conn, a.project)
+    for r in rows:
+        print(f"{r['status']:<34} {r['project']:<20.20} {r['date']}  {r['name'][:60]}  [{r['library']}]")
+    bad = sum(1 for r in rows if r["status"] != "cleared")
+    print(f"{len(rows)} uses recorded, {bad} without a cleared license")
+
+
 def cmd_search(a):
     with db.connect() as conn:
         res = searchmod.search(conn, " ".join(a.query), searchmod.Filters(commercial_only=a.commercial), a.limit)
@@ -149,6 +181,13 @@ def main():
     s.add_argument("--model", choices=["clap-general", "clap-unfused"],
                    help="switching model discards the existing embeddings")
     s.set_defaults(fn=cmd_embed)
+    s = sub.add_parser("write-back", help="write edited metadata into the audio files (lists only, unless --apply)")
+    s.add_argument("--ids", type=int, nargs="+", help="file ids; default is every file edited in the app")
+    s.add_argument("--apply", action="store_true", help="actually modify the files")
+    s.set_defaults(fn=cmd_write_back)
+    s = sub.add_parser("audit", help="list recorded uses of sounds with their license status")
+    s.add_argument("--project"); s.add_argument("--csv", action="store_true", help="write a CSV to data/exports")
+    s.set_defaults(fn=cmd_audit)
     s = sub.add_parser("search", help="search from the terminal")
     s.add_argument("query", nargs="+"); s.add_argument("--limit", type=int, default=20)
     s.add_argument("--commercial", action="store_true"); s.set_defaults(fn=cmd_search)
