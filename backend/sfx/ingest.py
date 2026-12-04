@@ -29,6 +29,28 @@ def add_root(conn: sqlite3.Connection, path: str, name: str | None = None, vendo
     return cur.lastrowid
 
 
+def relocate_root(conn: sqlite3.Connection, root_id: int, new_path: str) -> int:
+    """Point a library folder at a new location (another Mac, another drive).
+    Rewrites the stored paths only; file ids, favorites, collections and
+    everything else keyed to them stay as they are. Returns the file count."""
+    new_path = os.path.realpath(os.path.expanduser(new_path))
+    if not os.path.isdir(new_path):
+        raise ValueError(f"not a folder: {new_path}")
+    root = conn.execute("SELECT path FROM roots WHERE id = ?", (root_id,)).fetchone()
+    if not root:
+        raise ValueError(f"no library folder with id {root_id}")
+    old = root["path"]
+    if old == new_path:
+        return 0
+    if conn.execute("SELECT 1 FROM roots WHERE path = ? AND id != ?", (new_path, root_id)).fetchone():
+        raise ValueError(f"already a library folder: {new_path}")
+    n = conn.execute("UPDATE files SET path = ? || substr(path, ?) WHERE root_id = ?",
+                     (new_path, len(old) + 1, root_id)).rowcount
+    conn.execute("UPDATE roots SET path = ? WHERE id = ?", (new_path, root_id))
+    conn.commit()
+    return n
+
+
 def _walk(root: str):
     stack = [root]
     while stack:

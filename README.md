@@ -38,6 +38,29 @@ Version pins, do not bump one without the others: the drag plugin keeps the `tau
 
 The app starts the backend from `backend/.venv` in this checkout and stops it on quit. Set `SFX_BACKEND_DIR` if the checkout moves.
 
+## Setting up on a second Mac
+
+1. Install the tools: [uv](https://docs.astral.sh/uv/), Node.js, Rust (`https://rustup.rs`) and the Xcode command line tools (`xcode-select --install`).
+2. Clone this repository, then:
+
+   ```sh
+   cd backend && uv sync
+   cd ../app && npm install && npm run tauri build
+   ```
+
+   Build the app on each Mac: a build only runs on the processor type it was built on, and it looks for the backend in the clone it was built from.
+3. The index is not in the repository. Either start fresh (`sfx add`, `sfx scan`), or copy `data/index.db` from the other Mac to keep favorites, collections and license settings, then point it at this Mac's copy of the libraries:
+
+   ```sh
+   cd backend
+   uv run sfx roots                                  # shows which library folders are not found here
+   uv run sfx relocate /path/to/parent               # matches missing libraries by folder name inside this folder
+   uv run sfx relocate "/path/to/Library" --root 3   # or one library at a time
+   uv run sfx scan
+   ```
+
+   Quit the app on the source Mac before copying `index.db`. Copying an index back the other way needs the same `relocate` step.
+
 ## Search
 
 Words are ANDed, the last word matches as a prefix, `"quoted phrases"` stay together, `-word` excludes. If nothing matches every word, results matching any word are shown. Favorites and previously used sounds rank slightly higher. Duplicates and files no longer on disk are hidden.
