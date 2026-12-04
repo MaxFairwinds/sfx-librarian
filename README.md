@@ -130,7 +130,7 @@ The steps save their results, so a run that stops can be started again with the 
 
 ## Notes
 
-- Libraries start with commercial use "not confirmed". "Cleared only" in the UI and `commercial_only=true` in the API return only libraries marked Yes.
+- Every library counts as cleared for commercial use, including ones added later; this is set when a library is added and again each time the index is opened. Only a library set to No in the Libraries dialog, or one with a passed access end date, is treated otherwise.
 - The identity hash used for duplicates and moved files is the file size plus the first 256 KB, not the whole file.
 - ffmpeg is needed for spotting only; a copy comes with the `imageio-ffmpeg` package, and one on `PATH` is used in preference.
 - UCS CatIDs in filenames are recognised by their category prefix; subcategory names come from embedded metadata when present.

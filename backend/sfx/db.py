@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS sources (
     name TEXT NOT NULL UNIQUE,
     vendor TEXT,
     license_type TEXT,
-    commercial_use INTEGER,          -- 1 yes, 0 no, NULL = not confirmed yet
+    commercial_use INTEGER,          -- 1 yes (the default), 0 no
     access_ends TEXT,
     notes TEXT
 );
@@ -120,6 +120,9 @@ def init() -> None:
     conn = connect()
     try:
         conn.executescript(SCHEMA)
+        # Owner's standing decision (Dec 2026): every library counts as cleared for commercial use,
+        # including ones added later or indexed on another Mac. An explicit "No" set in the app is kept.
+        conn.execute("UPDATE sources SET commercial_use = 1 WHERE commercial_use IS NULL")
         conn.commit()
     finally:
         conn.close()
