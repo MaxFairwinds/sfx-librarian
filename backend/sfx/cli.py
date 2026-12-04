@@ -159,7 +159,7 @@ def cmd_spot(a):
     from . import spot
 
     sys.exit(spot.run(a.video, out=a.out, screenplay=a.screenplay, shot_list=a.shot_list, cues_file=a.cues,
-                      candidates=a.candidates, include_unconfirmed=a.include_unconfirmed, start_tc=a.start_tc,
+                      candidates=a.candidates, cleared_only=a.cleared_only, start_tc=a.start_tc,
                       per_shot=a.frames_per_shot, model=a.model, collection=a.collection,
                       copy_files=not a.no_files, redo=a.redo, shots_only=a.shots_only))
 
@@ -208,8 +208,8 @@ def main():
     s.add_argument("--cues", help="JSON file of cues to search for, instead of describing the video")
     s.add_argument("--out", help="output folder; default data/spotting/<video name>")
     s.add_argument("--candidates", type=int, default=5, help="candidates per cue (default 5)")
-    s.add_argument("--include-unconfirmed", action="store_true",
-                   help="also offer sounds from libraries not confirmed for commercial use")
+    s.add_argument("--cleared-only", action="store_true",
+                   help="offer only sounds from libraries confirmed for commercial use")
     s.add_argument("--start-tc", help="timecode of the first frame, e.g. 01:00:00:00; default is the video's own, or zero")
     s.add_argument("--frames-per-shot", type=int, default=3)
     s.add_argument("--model", default="claude-opus-5-5", help="vision model that describes the shots")

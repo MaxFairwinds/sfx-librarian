@@ -109,7 +109,7 @@ What it does, in order:
    - `markers.mid`: one marker per cue as a MIDI file at 120 bpm. Import it into a Logic project set to 120 bpm, with the project start at the video's first frame. `markers.txt` has the same list as timecode and name.
    - `candidates/`: a copy of each candidate named by the cue's timecode, e.g. `01-00-03-00 C002-1 Door Slam.wav`. Long recordings are cut to an excerpt around the part that matched.
 
-Only libraries confirmed for commercial use are searched. While none is confirmed, every cue comes back empty and the script says so; `--include-unconfirmed` searches everything and labels each candidate with its license status.
+Every library is searched, and each candidate is labelled with its license status. `--cleared-only` limits candidates to libraries confirmed for commercial use.
 
 The steps save their results, so a run that stops can be started again with the same command. The cues are in `cues.json` in the output folder: edit them and run again to search the edited list without describing the video again (`--redo` starts over). To skip the describe step entirely, write the cues yourself and pass `--cues FILE`:
 
