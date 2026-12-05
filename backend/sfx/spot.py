@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import config, describe, video
+from . import config, describe, reaper, video
 
 LICENSE = {1: "cleared", 0: "no commercial use", None: "not confirmed"}
 MATCHED = {"hybrid": "words and sound", "all": "all words", "any": "some words", "similar": "sound"}
@@ -244,6 +244,7 @@ def write_outputs(out: Path, sheet: dict) -> None:
                             "original_path": k["path"], "file_id": k["file_id"]})
     markers = [(c["start"], f"{c['id']:03d} {c['title']}") for c in sheet["cues"]]
     (out / "markers.mid").write_bytes(video.marker_midi(markers, sheet["duration"]))
+    (out / "spotting.rpp").write_text(reaper.project(sheet, out), encoding="utf-8")
     (out / "markers.txt").write_text("".join(f"{c['timecode_in']}\t{c['id']:03d} {c['title']}\n" for c in sheet["cues"]))
 
 
@@ -351,6 +352,7 @@ def run(path: str, out: str | None = None, screenplay: str | None = None, shot_l
     log(f"\n{len(cues)} cues, {empty} without candidates. Written to {out_dir}:")
     log("  cue_sheet.csv, cue_sheet.json   the cues with their candidates")
     log("  markers.mid, markers.txt        one marker per cue")
+    log("  spotting.rpp                    REAPER project: video, markers, and each cue's candidates as takes")
     if copy_files:
         log("  candidates/                     the candidate sounds, named by timecode")
     if collection:

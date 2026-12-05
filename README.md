@@ -108,6 +108,7 @@ What it does, in order:
    - `cue_sheet.csv` and `cue_sheet.json`: every cue with its top candidates (5 by default, `--candidates N`), their library and license status.
    - `markers.mid`: one marker per cue as a MIDI file at 120 bpm. Import it into a Logic project set to 120 bpm, with the project start at the video's first frame. `markers.txt` has the same list as timecode and name.
    - `candidates/`: a copy of each candidate named by the cue's timecode, e.g. `01-00-03-00 C002-1 Door Slam.wav`. Long recordings are cut to an excerpt around the part that matched.
+   - `spotting.rpp`: a REAPER project. Open it in REAPER: the video is on the first track, with tracks for ambiences, effects and foley below it and a marker per cue. Each cue is one item at its start time holding all its candidates as takes, the top candidate active; select the item and press `T` to step through the alternates. Ambience items run the length of the cue; effect and foley items show up to 10 seconds of the sound, and dragging the item's edge reveals the rest. The ruler shows the video's timecode. The project refers to the files in `candidates/` by relative path, so move the output folder as a whole. With `--no-files` it refers to the library files directly.
 
 Every library is searched, and each candidate is labelled with its license status. `--cleared-only` limits candidates to libraries confirmed for commercial use.
 
