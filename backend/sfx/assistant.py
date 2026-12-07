@@ -9,6 +9,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
+import time
+from contextlib import closing
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -18,6 +21,8 @@ from . import config
 
 MODEL = os.environ.get("SFX_ASSISTANT_MODEL", "claude-haiku-5-5")
 MAX_SHOWN = 200
+# Chats are kept apart from index.db, so replacing the index (say with one embedded on another Mac) keeps them.
+CHATS_DB = config.HOME / "chats.db"
 
 SYSTEM = """You are the assistant inside SFX Library, a Mac app a sound designer uses to find sound effects in \
 their own libraries and drag them into Logic. You help them find the right clips.
@@ -220,13 +225,68 @@ def _activity(name: str, a: dict) -> str:
             "add_to_collection": f"Adding to {a.get('collection')}"}.get(what, what)
 
 
+# ---------------------------------------------------------------- saved chats
+
+def _chats() -> sqlite3.Connection:
+    config.HOME.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(CHATS_DB, timeout=30)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA foreign_keys = ON")
+    c.executescript("""
+        CREATE TABLE IF NOT EXISTS chats (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, created REAL NOT NULL,
+                                          updated REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY,
+            chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+            role TEXT NOT NULL, text TEXT NOT NULL, picks TEXT NOT NULL DEFAULT '[]', error TEXT, created REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat_id, id);
+    """)
+    return c
+
+
+def _new_chat(first_message: str) -> int:
+    title = (first_message.splitlines() or [""])[0][:80] or "Chat"
+    now = time.time()
+    with closing(_chats()) as c, c:
+        return c.execute("INSERT INTO chats (title, created, updated) VALUES (?,?,?)", (title, now, now)).lastrowid
+
+
+def _save(chat_id: int, role: str, text: str, picks: list | None = None, error: str | None = None):
+    now = time.time()
+    with closing(_chats()) as c, c:
+        c.execute("INSERT INTO messages (chat_id, role, text, picks, error, created) VALUES (?,?,?,?,?,?)",
+                  (chat_id, role, text, json.dumps(picks or []), error, now))
+        c.execute("UPDATE chats SET updated = ? WHERE id = ?", (now, chat_id))
+
+
+def _messages(chat_id: int) -> list[dict]:
+    with closing(_chats()) as c:
+        return [{"role": r["role"], "text": r["text"], "picks": json.loads(r["picks"]), "error": r["error"]}
+                for r in c.execute("SELECT * FROM messages WHERE chat_id = ? ORDER BY id", (chat_id,))]
+
+
+def _history(chat_id: int) -> str:
+    """What was said so far in a saved chat, for Claude to read when the chat is picked up again."""
+    lines = []
+    for m in _messages(chat_id)[-40:]:
+        text = m["text"] if len(m["text"]) <= 3000 else m["text"][:3000] + "..."
+        shown = "".join(f"\n(You put a list in the app, {p['title']!r}: {', '.join(f'#{i}' for i in p['ids'][:40])})"
+                        for p in m["picks"])
+        lines.append(f"{'User' if m['role'] == 'user' else 'You'}: {text}{shown}")
+    if not lines:
+        return ""
+    return "[This chat is being picked up again. What was said before:\n\n" + "\n\n".join(lines) + "]\n\n"
+
+
 # ---------------------------------------------------------------- one conversation
 
 class Conversation:
     """One Claude session. A single task owns the SDK client from connect to disconnect (the SDK requires that);
     requests hand it a message and read the events it sends back."""
 
-    def __init__(self):
+    def __init__(self, chat_id: int, history: str = ""):
+        self.chat_id = chat_id
+        self.history = history                        # earlier turns of a saved chat; goes in front of the first message
+        self.reply: dict | None = None                # Claude's answer in the turn in progress, saved when it ends
         self.inbox: asyncio.Queue[str] = asyncio.Queue()
         self.out: asyncio.Queue[dict] | None = None   # events of the turn in progress; None between turns
         self.client = None
@@ -239,16 +299,31 @@ class Conversation:
 
     def ask(self, prompt: str) -> asyncio.Queue:
         self.out, self.stopped = asyncio.Queue(), False
-        self.inbox.put_nowait(prompt)
+        self.reply = {"text": "", "picks": [], "error": None}
+        self.inbox.put_nowait(self.history + prompt)
+        self.history = ""
         return self.out
 
     def _emit(self, event: dict):
-        if self.out is not None:
-            self.out.put_nowait(event)
+        if self.out is None:
+            return
+        self.out.put_nowait(event)
+        if event["type"] == "text":
+            self.reply["text"] += event["text"]
+        elif event["type"] == "show":
+            self.reply["picks"].append({"ids": event["ids"], "title": event["title"]})
+        elif event["type"] == "error":
+            self.reply["error"] = event["message"]
 
     def _end(self, event: dict):
+        """Finish the turn. The answer is saved here, not by the request, so it is kept if the window goes away."""
         self._emit(event)
-        self.out = None
+        reply, self.reply, self.out = self.reply, None, None
+        if reply and (reply["text"] or reply["picks"] or reply["error"]):
+            try:
+                _save(self.chat_id, "claude", reply["text"], reply["picks"], reply["error"])
+            except sqlite3.Error:
+                pass
 
     def _options(self):
         from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server
@@ -344,12 +419,13 @@ _current: Conversation | None = None
 class ChatMessage(BaseModel):
     message: str
     selected: list[int] = []
+    chat_id: int | None = None   # a saved chat to continue; none starts a new one
 
 
 @router.post("/chat")
 async def chat(body: ChatMessage):
     """Send a message; the reply streams back as server-sent events:
-    text (a piece of the answer), tool (what Claude is doing), show (ids for the main list), refresh, done, error."""
+    chat (the id of the chat this is saved under), text (a piece of the answer), tool (what Claude is doing), show (ids for the main list), refresh, done, error."""
     global _current
     text = body.message.strip()
     if not text:
@@ -361,11 +437,20 @@ async def chat(body: ChatMessage):
         if rows:
             names = "; ".join(f"#{r['id']} {r['name']}" for r in rows)
             text = f"[Selected in the app: {names}]\n\n{text}"
-    if _current is None or not _current.alive:
-        _current = Conversation()
+    chat_id = body.chat_id
+    if chat_id is None:
+        chat_id = _new_chat(body.message.strip())
+    elif not any(c["id"] == chat_id for c in chats()):
+        raise HTTPException(404, "That chat no longer exists.")
+    if _current is None or not _current.alive or _current.chat_id != chat_id:
+        if _current is not None:
+            _current.close()
+        _current = Conversation(chat_id, _history(chat_id))
+    _save(chat_id, "user", body.message.strip())
     out = _current.ask(text)
 
     async def events():
+        yield f"data: {json.dumps({'type': 'chat', 'id': chat_id})}\n\n"
         while True:
             event = await out.get()
             yield f"data: {json.dumps(event)}\n\n"
@@ -384,9 +469,38 @@ async def chat_stop():
 
 @router.post("/chat/reset")
 async def chat_reset():
-    """Forget the conversation; the next message starts a new one."""
+    """End the conversation in progress. What was said stays saved."""
     global _current
     if _current is not None:
         _current.close()
         _current = None
+    return {"ok": True}
+
+
+@router.get("/chats")
+def chats():
+    """Saved chats, most recent first."""
+    with closing(_chats()) as c:
+        return [dict(r) for r in c.execute(
+            "SELECT c.id, c.title, c.updated, COUNT(m.id) AS messages FROM chats c "
+            "LEFT JOIN messages m ON m.chat_id = c.id GROUP BY c.id ORDER BY c.updated DESC")]
+
+
+@router.get("/chats/{chat_id}")
+def chat_get(chat_id: int):
+    with closing(_chats()) as c:
+        row = c.execute("SELECT id, title, updated FROM chats WHERE id = ?", (chat_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "That chat no longer exists.")
+    return {**dict(row), "messages": _messages(chat_id)}
+
+
+@router.delete("/chats/{chat_id}")
+def chat_delete(chat_id: int):
+    global _current
+    if _current is not None and _current.chat_id == chat_id:
+        _current.close()
+        _current = None
+    with closing(_chats()) as c, c:
+        c.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
     return {"ok": True}

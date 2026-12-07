@@ -72,10 +72,12 @@
     <aside id="chat" hidden>
       <div class="chat-head">
         <span class="side-title">Assistant</span>
-        <button id="chat-new" class="ghost" title="Forget this conversation and start over">New chat</button>
+        <button id="chat-past" class="ghost" title="Past chats">History</button>
+        <button id="chat-new" class="ghost" title="Start a new chat; this one stays in History">New chat</button>
         <button id="chat-close" class="ghost" title="Hide">✕</button>
       </div>
       <div id="chat-log"></div>
+      <div id="chat-history" hidden></div>
       <form id="chat-form">
         <textarea id="chat-input" rows="3" placeholder="Describe the sound you need. Enter to send."></textarea>
         <button id="chat-send" class="primary" type="submit">Send</button>
