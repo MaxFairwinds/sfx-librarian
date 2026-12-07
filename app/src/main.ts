@@ -1,6 +1,7 @@
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
+import { initChat } from "./chat";
 import { api, type Collection, type Facets, type Library, type Row, type SearchResult } from "./api";
-import { Waveform, type Region } from "./waveform";
+import { Waveform } from "./waveform";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -15,11 +16,11 @@ const els = {
   commercial: $<HTMLInputElement>("f-commercial"), collections: $("collections"),
   play: $<HTMLButtonElement>("btn-play"), time: $("time"), loop: $<HTMLInputElement>("c-loop"),
   mono: $<HTMLInputElement>("c-mono"), auto: $<HTMLInputElement>("c-auto"), vol: $<HTMLInputElement>("c-vol"),
-  rate: $<HTMLInputElement>("c-rate"), rateLabel: $("rate-label"), dragRegion: $("drag-region"),
+  rate: $<HTMLInputElement>("c-rate"), rateLabel: $("rate-label"), 
   dragFile: $("drag-file"), reveal: $("btn-reveal"), nowName: $("now-name"), nowDesc: $("now-desc"),
   nowMeta: $("now-meta"), waveMsg: $("wave-msg"), menu: $("menu"), toast: $("toast"),
   scanStatus: $("scan-status"), mode: $<HTMLSelectElement>("f-mode"), similarChip: $("similar-chip"),
-  regionSimilar: $("btn-region-similar"), edit: $<HTMLDialogElement>("edit"),
+  edit: $<HTMLDialogElement>("edit"),
   newCollection: $<HTMLInputElement>("new-collection"), libraries: $<HTMLDialogElement>("libraries"), libTable: $("lib-table"),
 };
 
@@ -36,10 +37,8 @@ let dragIcon = "";
 let searchSeq = 0;
 let loadingMore = false;
 const dragPaths = new Map<number, string>();
-let regionPath: { key: string; path: string } | null = null;
-// When set, the list shows sounds similar to a sound or selection, not the text query.
+// When set, the list shows sounds similar to a sound, or the assistant's picks, not the text query.
 let similar: { label: string; run: () => Promise<SearchResult> } | null = null;
-let semanticReady = false;
 
 // ---------------------------------------------------------------- formatting
 function fmtTime(t: number | null): string {
@@ -212,12 +211,10 @@ function applyRate() {
 
 function loadSound(r: Row, play: boolean) {
   current = r;
-  regionPath = null;
   audio.src = api.audioUrl(r.id);
   applyRate();
   audio.loop = els.loop.checked;
   wave.set([], r.duration ?? 0);
-  updateRegionUi(null);
   renderNow(r);
   els.dragFile.hidden = !inTauri;
   els.reveal.hidden = false;
@@ -266,22 +263,12 @@ async function playFrom(t: number | null) {
 
 function togglePlay() {
   if (!current) { if (results.length) select(Math.max(sel, 0), true); return; }
-  if (audio.paused) {
-    const r = wave.region;
-    const outside = r && (audio.currentTime < r.start || audio.currentTime >= r.end - 0.01);
-    void playFrom(outside ? r.start : audio.ended ? 0 : null);
-  } else {
-    audio.pause();
-  }
+  if (audio.paused) void playFrom(audio.ended ? 0 : null);
+  else audio.pause();
 }
 
 function tick() {
   if (current) {
-    const r = wave.region;
-    if (r && !audio.paused && audio.currentTime >= r.end) {
-      if (els.loop.checked) audio.currentTime = r.start;
-      else { audio.pause(); audio.currentTime = r.end; }
-    }
     wave.time = audio.currentTime;
     wave.draw();
     els.time.textContent = `${fmtTime(audio.currentTime)} / ${fmtTime(wave.duration)}`;
@@ -289,23 +276,7 @@ function tick() {
   requestAnimationFrame(tick);
 }
 
-function updateRegionUi(r: Region | null) {
-  audio.loop = els.loop.checked && !r; // with a selection, looping is handled in tick()
-  els.regionSimilar.hidden = !(r && semanticReady);
-  if (r && inTauri) {
-    els.dragRegion.hidden = false;
-    els.dragRegion.textContent = `Drag selection to Logic (${(r.end - r.start).toFixed(2)} s)`;
-  } else {
-    els.dragRegion.hidden = true;
-  }
-}
-
 wave.onSeek = (t) => { if (current) { audio.currentTime = t; if (audio.paused && els.auto.checked) void playFrom(null); } };
-wave.onRegion = (r, final) => {
-  updateRegionUi(r);
-  regionPath = null;
-  if (final && r && current && inTauri) void regionPathFor(current, r); // export now so the drag is instant
-};
 audio.addEventListener("play", () => (els.play.textContent = "Pause"));
 audio.addEventListener("pause", () => (els.play.textContent = "Play"));
 audio.addEventListener("error", () => { if (current && audio.error) els.waveMsg.textContent = "This file cannot be played."; });
@@ -316,14 +287,6 @@ async function dragPathFor(r: Row): Promise<string> {
   if (have) return have;
   const { path } = await api.dragPath(r.id);
   dragPaths.set(r.id, path);
-  return path;
-}
-
-async function regionPathFor(r: Row, region: Region): Promise<string> {
-  const key = `${r.id}:${region.start.toFixed(4)}:${region.end.toFixed(4)}`;
-  if (regionPath?.key === key) return regionPath.path;
-  const { path } = await api.exportRegion(r.id, region.start, region.end);
-  regionPath = { key, path };
   return path;
 }
 
@@ -353,10 +316,6 @@ els.rows.addEventListener("dragstart", (e) => {
   void dragOut(() => Promise.all(rows.map(dragPathFor)), rows);
 });
 els.dragFile.addEventListener("dragstart", (e) => { e.preventDefault(); if (current) { const r = current; void dragOut(async () => [await dragPathFor(r)], [r]); } });
-els.dragRegion.addEventListener("dragstart", (e) => {
-  e.preventDefault();
-  if (current && wave.region) { const r = current, reg = wave.region; void dragOut(async () => [await regionPathFor(r, reg)], [r]); }
-});
 
 // ---------------------------------------------------------------- favorites, collections, menu
 async function toggleFav(i: number) {
@@ -370,21 +329,12 @@ async function toggleFav(i: number) {
 function setSimilar(next: typeof similar) {
   similar = next;
   els.similarChip.hidden = !next;
-  els.similarChip.textContent = next ? `Like: ${next.label}` : "";
+  els.similarChip.textContent = next?.label ?? "";
   void runSearch();
 }
 
 function moreLikeThis(r: Row) {
-  setSimilar({ label: r.name, run: () => api.similar(r.id, els.commercial.checked) });
-}
-
-function likeSelection() {
-  if (!current || !wave.region) return;
-  const r = current, reg = { ...wave.region };
-  setSimilar({
-    label: `${(reg.end - reg.start).toFixed(1)} s of ${r.name}`,
-    run: () => api.similarRegion(r.id, reg.start, reg.end, els.commercial.checked),
-  });
+  setSimilar({ label: `Like: ${r.name}`, run: () => api.similar(r.id, els.commercial.checked) });
 }
 
 function renderCollections() {
@@ -494,7 +444,6 @@ async function pollStatus() {
     const s = await api.status();
     dragIcon = s.drag_icon;
     const em = s.embeddings;
-    semanticReady = em.ready;
     els.mode.hidden = !em.ready;
     const sc = s.scan;
     if (sc.running) {
@@ -515,6 +464,19 @@ async function pollStatus() {
   }
 }
 
+// ---------------------------------------------------------------- assistant
+const chat = initChat({
+  selected: () => targets().map((r) => r.id),
+  show: (ids, title) => setSimilar({ label: title, run: () => api.files(ids) }),
+  play: (id) => {
+    const i = results.findIndex((r) => r.id === id);
+    if (i >= 0) { select(i, true); return; }
+    api.files([id]).then((res) => { if (res.results[0]) loadSound(res.results[0], true); else toast(`Sound #${id} is not in the index`); },
+      (e) => toast(e.message));
+  },
+  refresh: () => void refreshFacets(),
+});
+
 // ---------------------------------------------------------------- events
 let debounce = 0;
 els.q.addEventListener("input", () => {
@@ -523,7 +485,6 @@ els.q.addEventListener("input", () => {
   debounce = window.setTimeout(runSearch, 80);
 });
 els.similarChip.addEventListener("click", () => setSimilar(null));
-els.regionSimilar.addEventListener("click", likeSelection);
 for (const el of [els.category, els.library, els.duration, els.channels, els.commercial, els.mode]) el.addEventListener("change", () => void runSearch());
 
 els.rows.addEventListener("click", (e) => {
@@ -659,7 +620,7 @@ $("edit-save").addEventListener("click", () => void saveEdit(false));
 $("edit-save-write").addEventListener("click", () => void saveEdit(true));
 
 els.play.addEventListener("click", togglePlay);
-els.loop.addEventListener("change", () => updateRegionUi(wave.region));
+els.loop.addEventListener("change", () => (audio.loop = els.loop.checked));
 els.mono.addEventListener("change", () => { if (monoNode) monoNode.channelCount = els.mono.checked ? 1 : 2; });
 els.vol.addEventListener("input", () => (audio.volume = +els.vol.value));
 els.rate.addEventListener("input", applyRate);
@@ -686,7 +647,7 @@ document.addEventListener("keydown", (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey || els.libraries.open || els.edit.open) return;
   const t = e.target as HTMLElement;
   const inSearch = t === els.q;
-  const typing = !inSearch && (t.tagName === "INPUT" && (t as HTMLInputElement).type !== "range" && (t as HTMLInputElement).type !== "checkbox" || t.tagName === "SELECT");
+  const typing = !inSearch && (t.tagName === "INPUT" && (t as HTMLInputElement).type !== "range" && (t as HTMLInputElement).type !== "checkbox" || t.tagName === "SELECT" || t.tagName === "TEXTAREA");
   if (typing) return;
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault();
@@ -701,13 +662,13 @@ document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   if (e.key === "/") { e.preventDefault(); els.q.focus(); els.q.select(); }
   else if (e.key === " ") { e.preventDefault(); togglePlay(); }
-  else if (e.key === "Enter") { if (sel >= 0) { e.preventDefault(); void playFrom(wave.region?.start ?? 0); } }
+  else if (e.key === "Enter") { if (sel >= 0) { e.preventDefault(); void playFrom(0); } }
   else if (k === "f") void toggleFav(sel);
   else if (k === "e") { if (sel >= 0) { e.preventDefault(); openEdit(); } }
-  else if (k === "s") { if (wave.region && current) likeSelection(); else if (results[sel]) moreLikeThis(results[sel]); }
-  else if (k === "l") { els.loop.checked = !els.loop.checked; updateRegionUi(wave.region); }
+  else if (k === "a") { e.preventDefault(); chat.open(); }
+  else if (k === "s") { if (results[sel]) moreLikeThis(results[sel]); }
+  else if (k === "l") { els.loop.checked = !els.loop.checked; audio.loop = els.loop.checked; }
   else if (k === "m") { els.mono.checked = !els.mono.checked; els.mono.dispatchEvent(new Event("change")); }
-  else if (e.key === "Escape") wave.setRegion(null, true);
 });
 
 // ---------------------------------------------------------------- start

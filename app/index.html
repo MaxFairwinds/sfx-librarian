@@ -39,6 +39,7 @@
         <span class="spacer"></span>
         <span id="scan-status"></span>
         <button id="btn-libraries">Libraries</button>
+        <button id="btn-chat" title="Ask Claude to find sounds (A)">Assistant</button>
       </div>
     </header>
 
@@ -53,9 +54,9 @@
         <div><kbd>F</kbd> favorite</div>
         <div><kbd>S</kbd> more like this</div>
         <div><kbd>E</kbd> edit details</div>
+        <div><kbd>A</kbd> ask the assistant</div>
         <div><kbd>⌘</kbd>/<kbd>⇧</kbd> click: select several</div>
         <div><kbd>L</kbd> loop · <kbd>M</kbd> mono</div>
-        <div><kbd>esc</kbd> clear selection</div>
       </div>
     </aside>
 
@@ -67,6 +68,19 @@
       <div id="rows" tabindex="0"></div>
       <div id="empty" hidden></div>
     </main>
+
+    <aside id="chat" hidden>
+      <div class="chat-head">
+        <span class="side-title">Assistant</span>
+        <button id="chat-new" class="ghost" title="Forget this conversation and start over">New chat</button>
+        <button id="chat-close" class="ghost" title="Hide">✕</button>
+      </div>
+      <div id="chat-log"></div>
+      <form id="chat-form">
+        <textarea id="chat-input" rows="3" placeholder="Describe the sound you need. Enter to send."></textarea>
+        <button id="chat-send" class="primary" type="submit">Send</button>
+      </form>
+    </aside>
 
     <footer id="player">
       <div class="now">
@@ -86,8 +100,6 @@
         <label class="slider">Vol <input id="c-vol" type="range" min="0" max="1" step="0.01" value="0.9" /></label>
         <label class="slider">Speed <input id="c-rate" type="range" min="0.25" max="2" step="0.01" value="1" /><span id="rate-label">1.00×</span></label>
         <span class="spacer"></span>
-        <button id="btn-region-similar" class="ghost" hidden>Find sounds like selection</button>
-        <span id="drag-region" class="dragchip" draggable="true" hidden></span>
         <span id="drag-file" class="dragchip" draggable="true" hidden>Drag file to Logic</span>
         <button id="btn-reveal" class="ghost" hidden>Show in Finder</button>
       </div>

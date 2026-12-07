@@ -164,6 +164,16 @@ def cmd_spot(a):
                       copy_files=not a.no_files, redo=a.redo, shots_only=a.shots_only))
 
 
+def cmd_assistant_login(a):
+    """Sign the in-app assistant in to a Claude account, using Claude Code's own sign-in."""
+    from . import assistant
+
+    try:
+        os.execv(assistant.cli_path(), ["claude", "auth", "login"])
+    except FileNotFoundError as e:
+        sys.exit(str(e))
+
+
 def cmd_serve(a):
     import uvicorn
 
@@ -218,6 +228,8 @@ def main():
     s.add_argument("--shots-only", action="store_true", help="stop after the shot breakdown; sends nothing anywhere")
     s.add_argument("--redo", action="store_true", help="ignore the shots and cues saved by an earlier run")
     s.set_defaults(fn=cmd_spot)
+    s = sub.add_parser("assistant-login", help="sign the in-app assistant in to your Claude account (once per Mac)")
+    s.set_defaults(fn=cmd_assistant_login)
     s = sub.add_parser("serve", help="run the local API (and the UI, once built)")
     s.add_argument("--port", type=int, default=config.PORT); s.add_argument("--quiet", action="store_true")
     s.set_defaults(fn=cmd_serve)
