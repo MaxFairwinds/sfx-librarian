@@ -77,7 +77,10 @@
         <button id="chat-close" class="ghost" title="Hide">✕</button>
       </div>
       <div id="chat-log"></div>
-      <div id="chat-history" hidden></div>
+      <div id="chat-history" hidden>
+        <input id="chat-search" type="text" placeholder="Search past chats" autocomplete="off" spellcheck="false" />
+        <div id="chat-list"></div>
+      </div>
       <form id="chat-form">
         <textarea id="chat-input" rows="3" placeholder="Describe the sound you need. Enter to send."></textarea>
         <button id="chat-send" class="primary" type="submit">Send</button>
