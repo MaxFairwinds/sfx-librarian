@@ -49,13 +49,10 @@ export const api = {
   status: () => req<Status>("/status"),
   peaks: (id: number, signal?: AbortSignal) => req<{ duration: number; peaks: number[] }>(`/file/${id}/peaks`, { signal }),
   dragPath: (id: number) => req<{ path: string }>(`/file/${id}/drag`),
-  exportRegion: (file_id: number, start: number, end: number) =>
-    req<{ path: string }>("/export-region", json("POST", { file_id, start, end })),
   reveal: (id: number) => req(`/file/${id}/reveal`, json("POST")),
+  files: (ids: number[]) => req<SearchResult>(`/files?ids=${ids.join(",")}`),
   similar: (id: number, commercial_only: boolean) =>
     req<SearchResult>(`/similar?file_id=${id}&limit=200${commercial_only ? "&commercial_only=true" : ""}`),
-  similarRegion: (file_id: number, start: number, end: number, commercial_only: boolean) =>
-    req<SearchResult>("/similar-region", json("POST", { file_id, start, end, commercial_only, limit: 200 })),
   setInCollection: (collection: number, file: number, on: boolean) =>
     req(`/collections/${collection}/files/${file}`, json(on ? "PUT" : "DELETE")),
   createCollection: (name: string) => req<Collection>("/collections", json("POST", { name })),

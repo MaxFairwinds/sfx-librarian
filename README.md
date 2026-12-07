@@ -1,6 +1,6 @@
 # SFX Library Manager
 
-Local Mac app that indexes SFX libraries, searches them, previews with a waveform, and drags files or regions into Logic. Built from the build outline of Dec 3, 2026; All four milestones are built: find and drag, search by meaning, curate, and spot.
+Local Mac app that indexes SFX libraries, searches them, previews with a waveform, and drags files into Logic. Built from the build outline of Dec 3, 2026; All four milestones are built: find and drag, search by meaning, curate, and spot.
 
 ## Layout
 
@@ -73,9 +73,22 @@ uv run sfx embed              # embed every file that has no vector yet; safe to
 uv run sfx embed --limit 500  # or a batch at a time
 ```
 
-Once some files are embedded, the search box matches by words and by meaning together (reciprocal-rank fusion), "More like this" (`S`) finds similar sounds, and with a waveform selection `S` finds sounds like the selection. Each file gets one vector; files over 30 seconds also get one per 10-second window, so a detail inside a long ambience can be found and playback starts at that spot. Favorites are embedded first. Files without a vector still appear through keyword search.
+Once some files are embedded, the search box matches by words and by meaning together (reciprocal-rank fusion), "More like this" (`S`) finds similar sounds. Each file gets one vector; files over 30 seconds also get one per 10-second window, so a detail inside a long ambience can be found and playback starts at that spot. Favorites are embedded first. Files without a vector still appear through keyword search.
 
 Vectors are stored in `index.db`. Run the embed on the fastest Mac (Apple silicon uses the GPU) and copy `index.db` to the other one. The first run downloads the model (about 800 MB) from Hugging Face. Set `SFX_DEVICE=cpu` or `mps` to override the device.
+
+## Assistant
+
+The Assistant button (or `A`) opens a chat with Claude on the right. Describe the sound you need; Claude searches the libraries with the same keyword and meaning search as the search box, puts its picks in the main list (click the chip above the list to go back to normal search), and answers with `#123` links that play a sound. It sees what is selected in the list, so "more like this one" works, and it can add sounds to a collection when asked. It has no access to files, the shell or the web: only search, the list and collections.
+
+It runs through the Claude Agent SDK on your own Claude subscription, using the Claude Code sign-in on this Mac, and counts against that plan's usage limits. On a Mac where Claude Code has never been signed in, do it once:
+
+```sh
+cd backend
+uv run sfx assistant-login
+```
+
+The model is Claude Haiku 5.5; set `SFX_ASSISTANT_MODEL` (for example `claude-sonnet-5-5`) to change it. If `ANTHROPIC_API_KEY` is set in the environment the backend starts in, Claude uses that key and bills it instead of the subscription. This sign-in is for your own use of the app; a copy given to someone else needs their own sign-in or an API key.
 
 ## Curating
 

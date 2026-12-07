@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import audio, config, curate, db, ingest, vectors
+from . import assistant, audio, config, curate, db, ingest, vectors
 from . import search as searchmod
 
 app = FastAPI(title="SFX Library Manager", docs_url="/api-docs")
@@ -133,6 +133,19 @@ def facets():
 
 
 # --- files --------------------------------------------------------------------
+
+@app.get("/files")
+def files(ids: str):
+    """Rows for the given ids (comma-separated), in that order. The chat assistant's picks are shown through this."""
+    try:
+        wanted = [int(x) for x in ids.split(",") if x.strip()][:500]
+    except ValueError:
+        raise HTTPException(400, "ids must be numbers separated by commas")
+    with conn() as c:
+        found = searchmod.rows_by_id(c, wanted)
+    rows = [found[i] for i in dict.fromkeys(wanted) if i in found]
+    return {"total": len(rows), "mode": "browse", "results": rows}
+
 
 @app.get("/file/{file_id}")
 def file_detail(file_id: int):
@@ -444,8 +457,8 @@ def status():
         emb = vectors.counts(c)
         _semantic(c)
     emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading, error=qmodel.error)
-    # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`).
-    return {"api": 4, "files": n, "roots": roots, "scan": _scan, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
+    # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files).
+    return {"api": 5, "files": n, "roots": roots, "scan": _scan, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
             "embeddings": emb}
 
 
@@ -463,6 +476,8 @@ def add_root(body: NewRoot):
         except ValueError as e:
             raise HTTPException(400, str(e))
 
+
+app.include_router(assistant.router)
 
 if config.UI_DIST.is_dir():
     app.mount("/", StaticFiles(directory=config.UI_DIST, html=True), name="ui")
