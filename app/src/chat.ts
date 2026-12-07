@@ -14,7 +14,7 @@ export interface ChatHooks {
 
 interface Picks { ids: number[]; title: string }
 interface Saved { role: "user" | "claude"; text: string; picks: Picks[]; error: string | null }
-interface ChatInfo { id: number; title: string; updated: number }
+interface ChatInfo { id: number; title: string; updated: number; hit?: string }
 
 type ChatEvent =
   | { type: "chat"; id: number } | { type: "text"; text: string } | { type: "tool"; label: string } | { type: "show"; ids: number[]; title: string }
@@ -33,6 +33,7 @@ const rich = (text: string) =>
 export function initChat(hooks: ChatHooks) {
   const panel = $("chat"), log = $("chat-log"), input = $<HTMLTextAreaElement>("chat-input"), send = $<HTMLButtonElement>("chat-send");
   const toggle = $("btn-chat"), past = $("chat-history"), pastBtn = $("chat-past");
+  const list = $("chat-list"), find = $<HTMLInputElement>("chat-search");
   const lists: Picks[] = [];
   let busy = false;
   // The saved chat on screen; null until a new chat's first message is sent.
@@ -71,22 +72,51 @@ export function initChat(hooks: ChatHooks) {
     const d = new Date(t * 1000), sameYear = d.getFullYear() === new Date().getFullYear();
     return d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", ...(sameYear ? {} : { year: "numeric" }) });
   };
+  let listing = 0;
+  async function listPast() {
+    const q = find.value.trim(), mine = ++listing;
+    try {
+      const chats: ChatInfo[] = await (await fetch(`${API}/chats?q=${encodeURIComponent(q)}`)).json();
+      if (mine !== listing) return; // a newer search has gone out
+      list.innerHTML = chats.map((c) =>
+        `<div class="hrow${c.id === chatId ? " on" : ""}" data-chat="${c.id}" title="${esc(c.title)}"><span class="htitle">${esc(c.title)}</span>` +
+        `<span class="hmeta">${when(c.updated)}</span><button class="ghost hbtn" data-rename="${c.id}" title="Rename">✎</button>` +
+        `<button class="ghost hbtn" data-del="${c.id}" title="Delete this chat">✕</button>` +
+        (c.hit ? `<span class="hhit">${esc(c.hit)}</span>` : "") + `</div>`,
+      ).join("") || `<div class="hint">${q ? "No past chat mentions that." : "No saved chats yet."}</div>`;
+    } catch (e) {
+      list.innerHTML = `<div class="hint">Could not load past chats: ${esc((e as Error).message)}</div>`;
+    }
+  }
   async function showPast(on: boolean) {
     past.hidden = !on;
     log.hidden = on;
     pastBtn.classList.toggle("on", on);
-    if (!on) return;
-    try {
-      const chats: ChatInfo[] = await (await fetch(`${API}/chats`)).json();
-      past.innerHTML = chats.map((c) =>
-        `<div class="hrow${c.id === chatId ? " on" : ""}" data-chat="${c.id}" title="${esc(c.title)}"><span class="htitle">${esc(c.title)}</span>` +
-        `<span class="hmeta">${when(c.updated)}</span><button class="ghost hdel" data-del="${c.id}" title="Delete this chat">✕</button></div>`,
-      ).join("") || `<div class="hint">No saved chats yet.</div>`;
-    } catch (e) {
-      past.innerHTML = `<div class="hint">Could not load past chats: ${esc((e as Error).message)}</div>`;
-    }
+    if (on) { await listPast(); find.focus(); }
   }
-  async function openChat(id: number) {
+  /** Turn a row's title into a text box; Enter or clicking away saves, Escape leaves it. */
+  function rename(row: HTMLElement, id: number) {
+    const title = row.querySelector<HTMLElement>(".htitle")!;
+    const box = document.createElement("input");
+    box.type = "text";
+    box.className = "hedit";
+    box.value = title.textContent ?? "";
+    title.replaceWith(box);
+    box.focus();
+    box.select();
+    let done = false;
+    const finish = async (save: boolean) => {
+      if (done) return;
+      done = true;
+      const name = box.value.trim();
+      if (save && name && name !== title.textContent)
+        await fetch(`${API}/chats/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: name }) }).catch(() => null);
+      void listPast();
+    };
+    box.addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Enter") void finish(true); else if (e.key === "Escape") void finish(false); });
+    box.addEventListener("blur", () => void finish(true));
+  }
+  async function openChat(id: number, mark = "") {
     if (busy) void post("/chat/stop");
     const r = await fetch(`${API}/chats/${id}`).catch(() => null);
     if (!r || !r.ok) { if (r?.status === 404 && id === chatId) setChat(null); return; }
@@ -102,6 +132,9 @@ export function initChat(hooks: ChatHooks) {
     }
     void showPast(false);
     log.scrollTop = log.scrollHeight;
+    // Opened from a search: go to the first message that has the word.
+    const hit = mark && [...log.querySelectorAll<HTMLElement>(".msg")].find((el) => el.textContent!.toLowerCase().includes(mark.toLowerCase()));
+    if (hit) { hit.classList.add("hit"); hit.scrollIntoView({ block: "center" }); }
   }
 
   async function ask(message: string) {
@@ -176,19 +209,24 @@ export function initChat(hooks: ChatHooks) {
     input.focus();
   });
   pastBtn.addEventListener("click", () => void showPast(past.hidden === true));
-  past.addEventListener("click", async (e) => {
+  let typing = 0;
+  find.addEventListener("input", () => { clearTimeout(typing); typing = window.setTimeout(() => void listPast(), 120); });
+  find.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (find.value) { find.value = ""; void listPast(); } else find.blur(); } });
+  list.addEventListener("click", async (e) => {
     const t = e.target as HTMLElement;
+    if (t.classList.contains("hedit")) return;
+    if (t.dataset.rename) { rename(t.closest<HTMLElement>(".hrow")!, +t.dataset.rename); return; }
     if (t.dataset.del) {
       // Two clicks to delete: the first asks.
       if (!t.classList.contains("sure")) { t.classList.add("sure"); t.textContent = "Delete?"; return; }
       const id = +t.dataset.del;
       await fetch(`${API}/chats/${id}`, { method: "DELETE" }).catch(() => null);
       if (id === chatId) { clear(); setChat(null); }
-      void showPast(true);
+      void listPast();
       return;
     }
     const row = t.closest<HTMLElement>("[data-chat]");
-    if (row) void openChat(+row.dataset.chat!);
+    if (row) void openChat(+row.dataset.chat!, find.value.trim().split(/\s+/)[0]);
   });
   $("chat-close").addEventListener("click", () => setOpen(false));
   toggle.addEventListener("click", () => setOpen(panel.hidden === true));

@@ -102,30 +102,6 @@ def similar(file_id: int, category: str | None = None, source_id: int | None = N
         return searchmod.by_vector(c, qvec, f, max(1, min(limit, 500)), vindex, exclude=file_id, audio_query=True)
 
 
-class RegionQuery(BaseModel):
-    file_id: int
-    start: float
-    end: float
-    commercial_only: bool = False
-    limit: int = 100
-
-
-@app.post("/similar-region")
-def similar_region(r: RegionQuery):
-    """Sounds that sound like the selected part of a file."""
-    with conn() as c:
-        path = _on_disk(_file(c, r.file_id))
-        if not _semantic(c):
-            raise HTTPException(409, "The sound-matching model is still loading; try again in a moment."
-                                if qmodel.loading else "No embeddings yet. Run `sfx embed` to build them.")
-        try:
-            qvec = qmodel.audio(path, r.start, r.end)
-        except ValueError as e:
-            raise HTTPException(400, str(e))
-        return searchmod.by_vector(c, qvec, searchmod.Filters(commercial_only=r.commercial_only),
-                                   max(1, min(r.limit, 500)), vindex, exclude=r.file_id, audio_query=True)
-
-
 @app.get("/facets")
 def facets():
     with conn() as c:
@@ -457,8 +433,8 @@ def status():
         emb = vectors.counts(c)
         _semantic(c)
     emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading, error=qmodel.error)
-    # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files; 6: saved chats).
-    return {"api": 6, "files": n, "roots": roots, "scan": _scan, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
+    # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files; 6: saved chats; 7: chat search, /activity).
+    return {"api": 7, "files": n, "roots": roots, "scan": _scan, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
             "embeddings": emb}
 
 

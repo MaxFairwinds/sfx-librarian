@@ -50,6 +50,8 @@ export const api = {
   peaks: (id: number, signal?: AbortSignal) => req<{ duration: number; peaks: number[] }>(`/file/${id}/peaks`, { signal }),
   dragPath: (id: number) => req<{ path: string }>(`/file/${id}/drag`),
   reveal: (id: number) => req(`/file/${id}/reveal`, json("POST")),
+  /** Tell the backend what was done with sounds, for the assistant; failures do not matter. */
+  activity: (ids: number[], kind: "played" | "dragged") => void req("/activity", json("POST", { ids, kind })).catch(() => null),
   files: (ids: number[]) => req<SearchResult>(`/files?ids=${ids.join(",")}`),
   similar: (id: number, commercial_only: boolean) =>
     req<SearchResult>(`/similar?file_id=${id}&limit=200${commercial_only ? "&commercial_only=true" : ""}`),

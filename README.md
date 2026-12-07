@@ -32,7 +32,10 @@ npm install
 npm run build          # the backend also serves this build in a browser
 npm run tauri dev      # development window
 npm run tauri build    # SFX Library.app in src-tauri/target/release/bundle/macos
+npm run app            # the same build, then installed over /Applications/SFX Library.app and reopened
 ```
+
+The copy in `/Applications` is a separate copy: after changing the UI or the shell, `npm run app` is what updates it.
 
 Version pins, do not bump one without the others: the drag plugin keeps the `tauri` crate at 2.11.x, so `tauri-macros` is pinned to 2.6.3 in `Cargo.lock` and `@tauri-apps/api` to 2.11 in `package.json`.
 
@@ -81,7 +84,9 @@ Vectors are stored in `index.db`. Run the embed on the fastest Mac (Apple silico
 
 The Assistant button (or `A`) opens a chat with Claude on the right. Describe the sound you need; Claude searches the libraries with the same keyword and meaning search as the search box, puts its picks in the main list (click the chip above the list to go back to normal search), and answers with `#123` links that play a sound. It sees what is selected in the list, so "more like this one" works, and it can add sounds to a collection when asked. It has no access to files, the shell or the web: only search, the list and collections.
 
-Every chat is saved (in `data/chats.db`, apart from the index). History in the panel lists past chats; open one to read it, bring its picks back into the list, or carry on where it left off. New chat starts a fresh one, and the app reopens on the chat you were last in.
+Every chat is saved (in `data/chats.db`, apart from the index). History in the panel lists past chats; open one to read it, bring its picks back into the list, or carry on where it left off. New chat starts a fresh one, and the app reopens on the chat you were last in. The search box above the list finds chats by anything said in them (every word must occur) and opens the chat at the first message that has it; the pencil renames a chat.
+
+The app notes which sounds you listen to for a couple of seconds and which you drag into another program (also in `chats.db`), and Claude can look that up, so "more like the ones I used last week" works and it can tell which of its picks you went with.
 
 It runs through the Claude Agent SDK on your own Claude subscription, using the Claude Code sign-in on this Mac, and counts against that plan's usage limits. On a Mac where Claude Code has never been signed in, do it once:
 
@@ -142,7 +147,7 @@ The steps save their results, so a run that stops can be started again with the 
 
 ## API
 
-`GET /search` (`meaning=` matches a description by sound while `q` supplies the keywords), `GET /similar`, `GET /file/{id}`, `GET /file/{id}/audio`, `GET /file/{id}/peaks`, `GET /file/{id}/drag`, `POST /export-region`, `GET|POST /collections`, `PUT|DELETE /collections/{id}/files/{file_id}`, `POST /similar-region`, `PATCH /metadata`, `POST /write-back`, `POST /usage`, `GET /audit`, `POST /audit/export`, `PATCH /collections/{id}`, `POST /collections/{id}/mark-used`, `GET /sources`, `PATCH /sources/{id}`, `POST /roots`, `POST /scan`, `GET /status`. Interactive docs at `/api-docs`.
+`GET /search` (`meaning=` matches a description by sound while `q` supplies the keywords), `GET /similar`, `GET /file/{id}`, `GET /file/{id}/audio`, `GET /file/{id}/peaks`, `GET /file/{id}/drag`, `POST /export-region`, `GET|POST /collections`, `PUT|DELETE /collections/{id}/files/{file_id}`, `PATCH /metadata`, `POST /write-back`, `POST /usage`, `GET /audit`, `POST /audit/export`, `PATCH /collections/{id}`, `POST /collections/{id}/mark-used`, `GET /sources`, `PATCH /sources/{id}`, `POST /roots`, `POST /scan`, `GET /status`. Interactive docs at `/api-docs`.
 
 ## Notes
 

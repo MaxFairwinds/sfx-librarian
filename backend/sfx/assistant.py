@@ -37,6 +37,9 @@ call usually works best. Run several different searches before you answer when t
 - When you have picks, call show_sounds with their ids, best first. That puts them in the app's main list, where the \
 user can audition them and drag them into Logic. Do this whenever you recommend sounds; the user cannot act on ids alone.
 - Only add sounds to a collection when the user asks you to.
+- my_activity lists the sounds the user actually dragged into Logic or listened to lately, and says which of them \
+were your picks. Use it when they refer to what they used or liked before ("like the ones I used last time"), and \
+to see what kind of sound they end up choosing. Search results also note sounds they have dragged before.
 
 How to answer:
 - Refer to a sound by its id written as #123 followed by its name; the app turns #123 into a link that plays it.
@@ -110,7 +113,9 @@ def _search(a: dict) -> str:
         return "No sounds match."
     head = {"any": "No sound matches every word; these match some of them.",
             "all": "Matched by keywords only.", "error": "The query could not be read."}.get(res["mode"], "")
-    lines = [_line(r) for r in res["results"]]
+    used = _dragged()
+    lines = [_line(r) + (" | the user has dragged this into Logic before" if r["id"] in used else "")
+             for r in res["results"]]
     return "\n".join(filter(None, [head, f"{res['total']} found, showing {len(lines)}:", *lines]))
 
 
@@ -155,6 +160,36 @@ def _collect(a: dict) -> str:
                       [(cid, r["id"]) for r in rows])
         c.commit()
     return f"Added {len(rows)} sounds to the collection {name!r}."
+
+
+def _my_activity(a: dict) -> str:
+    kind, days = a.get("kind"), max(0.1, float(a.get("days") or 30))
+    with closing(_chats()) as c:
+        seen = c.execute("SELECT file_id, kind, COUNT(*) AS n, MAX(created) AS last FROM activity "
+                         "WHERE created >= ? GROUP BY file_id, kind", (time.time() - days * 86400,)).fetchall()
+        picked = {i for (picks,) in c.execute("SELECT picks FROM messages WHERE picks != '[]'")
+                  for p in json.loads(picks) for i in p["ids"]}
+    by_file: dict[int, dict] = {}
+    for r in seen:
+        if kind in (None, r["kind"]):
+            by_file.setdefault(r["file_id"], {})[r["kind"]] = (r["n"], r["last"])
+    if a.get("picks_only"):
+        by_file = {i: v for i, v in by_file.items() if i in picked}
+    if not by_file:
+        return f"Nothing recorded in the last {days:g} days" + (" for that." if kind or a.get("picks_only") else ".")
+    # Dragged sounds first (that is the stronger sign), most recent first within each.
+    order = sorted(by_file, key=lambda i: ("dragged" in by_file[i], max(v[1] for v in by_file[i].values())), reverse=True)
+    order = order[:max(1, min(int(a.get("limit") or 20), 60))]
+    rows = {r["id"]: r for r in _rows(order)}
+    day = lambda t: time.strftime("%b %-d", time.localtime(t))
+    words = {"dragged": "dragged into Logic", "played": "listened to"}
+    lines = []
+    for i in order:
+        if i in rows:
+            did = "; ".join(f"{words[k]} {n} time{'s' if n != 1 else ''}, last {day(last)}"
+                            for k, (n, last) in sorted(by_file[i].items()))
+            lines.append(f"{_line(rows[i])} || {did}{'; one of your picks' if i in picked else ''}")
+    return "\n".join(lines) or "Those sounds are no longer in the index."
 
 
 _NUM, _STR, _IDS = {"type": "number"}, {"type": "string"}, {"type": "array", "items": {"type": "integer"}}
@@ -205,6 +240,12 @@ def _tools(emit):
             wrap(lambda a: "\n".join(_line(r, full=True) for r in _rows(a["sound_ids"][:40])) or "No such sounds.")),
         tool("library_overview", "List the libraries, categories and collections, with how many sounds each has.",
              {"type": "object", "properties": {}})(wrap(_overview)),
+        tool("my_activity", "Sounds the user dragged into Logic or listened to recently, most telling first, with "
+             "how often and whether each was one of your picks.", {"type": "object", "properties": {
+                 "kind": {"type": "string", "enum": ["dragged", "played"], "description": "Leave out for both."},
+                 "days": {**_NUM, "description": "How far back to look (default 30)."},
+                 "picks_only": {"type": "boolean", "description": "Only sounds you put in the list in some chat."},
+                 "limit": {"type": "integer"}}})(wrap(_my_activity)),
         tool("show_sounds", "Put sounds in the app's main list, in the order given, so the user can audition and "
              "drag them.", {"type": "object", "properties": {
                  "sound_ids": _IDS, "title": {**_STR, "description": "A few words naming the list."}},
@@ -221,7 +262,7 @@ def _activity(name: str, a: dict) -> str:
     if what == "search_sounds":
         return "Searching: " + " · ".join(str(a[k]) for k in ("query", "meaning") if a.get(k))
     return {"similar_sounds": f"Finding sounds like #{a.get('sound_id')}", "sound_details": "Reading details",
-            "library_overview": "Looking over the libraries", "show_sounds": "Putting picks in the list",
+            "library_overview": "Looking over the libraries", "my_activity": "Checking what you used", "show_sounds": "Putting picks in the list",
             "add_to_collection": f"Adding to {a.get('collection')}"}.get(what, what)
 
 
@@ -239,6 +280,9 @@ def _chats() -> sqlite3.Connection:
             chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
             role TEXT NOT NULL, text TEXT NOT NULL, picks TEXT NOT NULL DEFAULT '[]', error TEXT, created REAL NOT NULL);
         CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat_id, id);
+        CREATE TABLE IF NOT EXISTS activity (id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, kind TEXT NOT NULL,
+                                             created REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS activity_file ON activity (file_id, kind);
     """)
     return c
 
@@ -262,6 +306,21 @@ def _messages(chat_id: int) -> list[dict]:
     with closing(_chats()) as c:
         return [{"role": r["role"], "text": r["text"], "picks": json.loads(r["picks"]), "error": r["error"]}
                 for r in c.execute("SELECT * FROM messages WHERE chat_id = ? ORDER BY id", (chat_id,))]
+
+
+def _dragged() -> set[int]:
+    with closing(_chats()) as c:
+        return {r[0] for r in c.execute("SELECT DISTINCT file_id FROM activity WHERE kind = 'dragged'")}
+
+
+def _snippet(text: str, word: str, around: int = 45) -> str:
+    at = text.lower().find(word.lower())
+    if at < 0:
+        return ""
+    a, b = max(0, at - around), min(len(text), at + len(word) + around)
+    if a:
+        a = text.find(" ", a, at) + 1 or a   # start on a whole word
+    return ("…" if a else "") + " ".join(text[a:b].split()) + ("…" if b < len(text) else "")
 
 
 def _history(chat_id: int) -> str:
@@ -478,12 +537,56 @@ async def chat_reset():
 
 
 @router.get("/chats")
-def chats():
-    """Saved chats, most recent first."""
+def chats(q: str = ""):
+    """Saved chats, most recent first. With `q`, only chats where every word occurs in the title or in something
+    that was said; `hit` is then a piece of the first message that has the first word."""
+    words = q.split()[:8]
+    like = lambda w: "%" + w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    has = ("(c.title LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages x WHERE x.chat_id = c.id "
+           "AND x.text LIKE ? ESCAPE '\\'))")
     with closing(_chats()) as c:
-        return [dict(r) for r in c.execute(
-            "SELECT c.id, c.title, c.updated, COUNT(m.id) AS messages FROM chats c "
-            "LEFT JOIN messages m ON m.chat_id = c.id GROUP BY c.id ORDER BY c.updated DESC")]
+        found = [dict(r) for r in c.execute(
+            "SELECT c.id, c.title, c.updated, (SELECT COUNT(*) FROM messages m WHERE m.chat_id = c.id) AS messages "
+            f"FROM chats c {'WHERE ' + ' AND '.join([has] * len(words)) if words else ''} ORDER BY c.updated DESC",
+            [like(w) for w in words for _ in (0, 1)])]
+        for chat in found if words else ():
+            row = c.execute("SELECT text FROM messages WHERE chat_id = ? AND text LIKE ? ESCAPE '\\' ORDER BY id LIMIT 1",
+                            (chat["id"], like(words[0]))).fetchone()
+            chat["hit"] = _snippet(row["text"], words[0]) if row else ""
+    return found
+
+
+class Rename(BaseModel):
+    title: str
+
+
+@router.patch("/chats/{chat_id}")
+def chat_rename(chat_id: int, body: Rename):
+    title = " ".join(body.title.split())[:80]
+    if not title:
+        raise HTTPException(400, "A chat needs a title.")
+    with closing(_chats()) as c, c:
+        if not c.execute("UPDATE chats SET title = ? WHERE id = ?", (title, chat_id)).rowcount:
+            raise HTTPException(404, "That chat no longer exists.")
+    return {"ok": True, "title": title}
+
+
+class Activity(BaseModel):
+    ids: list[int]
+    kind: str
+
+
+@router.post("/activity")
+def activity(body: Activity):
+    """The app reports what the user did with sounds (played = listened for a couple of seconds, dragged = dropped
+    into another program), so the assistant can see which sounds they end up using."""
+    if body.kind not in ("played", "dragged"):
+        raise HTTPException(400, "kind must be played or dragged")
+    now = time.time()
+    with closing(_chats()) as c, c:
+        c.executemany("INSERT INTO activity (file_id, kind, created) VALUES (?,?,?)",
+                      [(i, body.kind, now) for i in body.ids[:500]])
+    return {"ok": True}
 
 
 @router.get("/chats/{chat_id}")

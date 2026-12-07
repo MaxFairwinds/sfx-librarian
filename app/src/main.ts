@@ -211,6 +211,7 @@ function applyRate() {
 
 function loadSound(r: Row, play: boolean) {
   current = r;
+  heard = 0;
   audio.src = api.audioUrl(r.id);
   applyRate();
   audio.loop = els.loop.checked;
@@ -267,7 +268,15 @@ function togglePlay() {
   else audio.pause();
 }
 
+// Seconds of the loaded sound heard so far; once it is a real listen (not just arrowing past) the assistant is told.
+let heard = 0, heardAt = 0;
 function tick() {
+  const now = performance.now();
+  if (current && !audio.paused && heard >= 0) {
+    heard += Math.min(0.25, (now - heardAt) / 1000);
+    if (heard >= Math.min(2, (wave.duration || 2) * 0.8)) { heard = -1; api.activity([current.id], "played"); }
+  }
+  heardAt = now;
   if (current) {
     wave.time = audio.currentTime;
     wave.draw();
@@ -300,7 +309,9 @@ async function dragOut(getPaths: () => Promise<string[]>, rows: Row[]) {
     await startDrag({ item: await getPaths(), icon: dragIcon, mode: "copy" }, (ev) => {
       // Dropped while a project collection is open: record the use for the license audit.
       const project = activeProject();
-      if (ev.result === "Dropped" && project) void markUsed(rows, project.name, true);
+      if (ev.result !== "Dropped") return;
+      api.activity(rows.map((r) => r.id), "dragged");
+      if (project) void markUsed(rows, project.name, true);
     });
   } catch (e) {
     toast(`Drag failed: ${(e as Error).message ?? e}`);
