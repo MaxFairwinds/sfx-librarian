@@ -12,8 +12,12 @@ export interface ChatHooks {
   refresh: () => void;
 }
 
+interface Picks { ids: number[]; title: string }
+interface Saved { role: "user" | "claude"; text: string; picks: Picks[]; error: string | null }
+interface ChatInfo { id: number; title: string; updated: number }
+
 type ChatEvent =
-  | { type: "text"; text: string } | { type: "tool"; label: string } | { type: "show"; ids: number[]; title: string }
+  | { type: "chat"; id: number } | { type: "text"; text: string } | { type: "tool"; label: string } | { type: "show"; ids: number[]; title: string }
   | { type: "refresh" } | { type: "done" } | { type: "error"; message: string };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -28,9 +32,12 @@ const rich = (text: string) =>
 
 export function initChat(hooks: ChatHooks) {
   const panel = $("chat"), log = $("chat-log"), input = $<HTMLTextAreaElement>("chat-input"), send = $<HTMLButtonElement>("chat-send");
-  const toggle = $("btn-chat");
-  const lists: { ids: number[]; title: string }[] = [];
+  const toggle = $("btn-chat"), past = $("chat-history"), pastBtn = $("chat-past");
+  const lists: Picks[] = [];
   let busy = false;
+  // The saved chat on screen; null until a new chat's first message is sent.
+  let chatId: number | null = +(localStorage.getItem("chat-id") ?? 0) || null;
+  const setChat = (id: number | null) => { chatId = id; localStorage.setItem("chat-id", id ? String(id) : ""); };
 
   const setOpen = (open: boolean) => {
     panel.hidden = !open;
@@ -47,6 +54,55 @@ export function initChat(hooks: ChatHooks) {
     return el;
   };
   const setBusy = (b: boolean) => { busy = b; send.textContent = b ? "Stop" : "Send"; };
+  const chip = (p: Picks) => {
+    lists.push(p);
+    const el = document.createElement("button");
+    el.className = "picks";
+    el.dataset.list = String(lists.length - 1);
+    el.textContent = `${p.title} · ${p.ids.length} ${p.ids.length === 1 ? "sound" : "sounds"}`;
+    el.title = "Show these in the list again";
+    return el;
+  };
+  const errEl = (msg: string) => { const el = document.createElement("div"); el.className = "err"; el.textContent = msg; return el; };
+  const clear = () => { log.innerHTML = ""; lists.length = 0; };
+
+  // ---- past chats
+  const when = (t: number) => {
+    const d = new Date(t * 1000), sameYear = d.getFullYear() === new Date().getFullYear();
+    return d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", ...(sameYear ? {} : { year: "numeric" }) });
+  };
+  async function showPast(on: boolean) {
+    past.hidden = !on;
+    log.hidden = on;
+    pastBtn.classList.toggle("on", on);
+    if (!on) return;
+    try {
+      const chats: ChatInfo[] = await (await fetch(`${API}/chats`)).json();
+      past.innerHTML = chats.map((c) =>
+        `<div class="hrow${c.id === chatId ? " on" : ""}" data-chat="${c.id}" title="${esc(c.title)}"><span class="htitle">${esc(c.title)}</span>` +
+        `<span class="hmeta">${when(c.updated)}</span><button class="ghost hdel" data-del="${c.id}" title="Delete this chat">✕</button></div>`,
+      ).join("") || `<div class="hint">No saved chats yet.</div>`;
+    } catch (e) {
+      past.innerHTML = `<div class="hint">Could not load past chats: ${esc((e as Error).message)}</div>`;
+    }
+  }
+  async function openChat(id: number) {
+    if (busy) void post("/chat/stop");
+    const r = await fetch(`${API}/chats/${id}`).catch(() => null);
+    if (!r || !r.ok) { if (r?.status === 404 && id === chatId) setChat(null); return; }
+    const saved: { messages: Saved[] } = await r.json();
+    clear();
+    setChat(id);
+    for (const m of saved.messages) {
+      if (m.role === "user") { add("user", esc(m.text)); continue; }
+      const el = add("claude");
+      if (m.text) { const body = document.createElement("div"); body.innerHTML = rich(m.text); el.append(body); }
+      for (const p of m.picks) el.append(chip(p));
+      if (m.error) el.append(errEl(m.error));
+    }
+    void showPast(false);
+    log.scrollTop = log.scrollHeight;
+  }
 
   async function ask(message: string) {
     add("user", esc(message));
@@ -57,26 +113,21 @@ export function initChat(hooks: ChatHooks) {
     status.textContent = "Thinking…";
     reply.append(body, status);
     let text = "";
-    const fail = (msg: string) => { const el = document.createElement("div"); el.className = "err"; el.textContent = msg; reply.append(el); };
+    const fail = (msg: string) => reply.append(errEl(msg));
     const handle = (ev: ChatEvent) => {
       const pinned = log.scrollTop + log.clientHeight > log.scrollHeight - 40;
-      if (ev.type === "text") { text += ev.text; body.innerHTML = rich(text); status.textContent = ""; }
+      if (ev.type === "chat") setChat(ev.id);
+      else if (ev.type === "text") { text += ev.text; body.innerHTML = rich(text); status.textContent = ""; }
       else if (ev.type === "tool") status.textContent = `${ev.label}…`;
       else if (ev.type === "show") {
-        lists.push(ev);
-        const chip = document.createElement("button");
-        chip.className = "picks";
-        chip.dataset.list = String(lists.length - 1);
-        chip.textContent = `${ev.title} · ${ev.ids.length} ${ev.ids.length === 1 ? "sound" : "sounds"}`;
-        chip.title = "Show these in the list again";
-        reply.insertBefore(chip, status);
+        reply.insertBefore(chip({ ids: ev.ids, title: ev.title }), status);
         hooks.show(ev.ids, ev.title);
       } else if (ev.type === "refresh") hooks.refresh();
       else if (ev.type === "error") fail(ev.message);
       if (pinned) log.scrollTop = log.scrollHeight;
     };
     try {
-      const r = await post("/chat", { message, selected: hooks.selected() });
+      const r = await post("/chat", { message, selected: hooks.selected(), chat_id: chatId });
       if (!r.ok || !r.body) throw new Error((await r.json().catch(() => null))?.detail ?? r.statusText);
       const reader = r.body.getReader(), decoder = new TextDecoder();
       let buf = "";
@@ -103,6 +154,7 @@ export function initChat(hooks: ChatHooks) {
     const message = input.value.trim();
     if (!message) return;
     input.value = "";
+    void showPast(false);
     void ask(message);
   };
 
@@ -118,13 +170,30 @@ export function initChat(hooks: ChatHooks) {
   });
   $("chat-new").addEventListener("click", async () => {
     await post("/chat/reset").catch(() => null);
-    log.innerHTML = "";
-    lists.length = 0;
+    clear();
+    setChat(null);
+    void showPast(false);
     input.focus();
+  });
+  pastBtn.addEventListener("click", () => void showPast(past.hidden === true));
+  past.addEventListener("click", async (e) => {
+    const t = e.target as HTMLElement;
+    if (t.dataset.del) {
+      // Two clicks to delete: the first asks.
+      if (!t.classList.contains("sure")) { t.classList.add("sure"); t.textContent = "Delete?"; return; }
+      const id = +t.dataset.del;
+      await fetch(`${API}/chats/${id}`, { method: "DELETE" }).catch(() => null);
+      if (id === chatId) { clear(); setChat(null); }
+      void showPast(true);
+      return;
+    }
+    const row = t.closest<HTMLElement>("[data-chat]");
+    if (row) void openChat(+row.dataset.chat!);
   });
   $("chat-close").addEventListener("click", () => setOpen(false));
   toggle.addEventListener("click", () => setOpen(panel.hidden === true));
   setOpen(localStorage.getItem("chat-open") === "1");
+  if (chatId) void openChat(chatId); // pick up where the last session left off
 
   return { open: () => setOpen(true) };
 }

@@ -457,8 +457,8 @@ def status():
         emb = vectors.counts(c)
         _semantic(c)
     emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading, error=qmodel.error)
-    # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files).
-    return {"api": 5, "files": n, "roots": roots, "scan": _scan, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
+    # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files; 6: saved chats).
+    return {"api": 6, "files": n, "roots": roots, "scan": _scan, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
             "embeddings": emb}
 
 

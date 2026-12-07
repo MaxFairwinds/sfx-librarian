@@ -6,7 +6,7 @@ Local Mac app that indexes SFX libraries, searches them, previews with a wavefor
 
 - `backend/` — Python (uv). Scanner, SQLite + FTS5 index, local API on `127.0.0.1:47810`.
 - `app/` — TypeScript + Vite UI, and the Tauri shell in `app/src-tauri/`.
-- `data/` — the index (`index.db`) and a cache of exported regions and converted files. Safe to delete; a scan rebuilds it. Library audio files are only ever read.
+- `data/` — the index (`index.db`) and a cache of exported regions and converted files. The index and cache are safe to delete; a scan rebuilds them. `chats.db` holds the assistant's saved chats and is not rebuilt. Library audio files are only ever read.
 
 ## Everyday use
 
@@ -80,6 +80,8 @@ Vectors are stored in `index.db`. Run the embed on the fastest Mac (Apple silico
 ## Assistant
 
 The Assistant button (or `A`) opens a chat with Claude on the right. Describe the sound you need; Claude searches the libraries with the same keyword and meaning search as the search box, puts its picks in the main list (click the chip above the list to go back to normal search), and answers with `#123` links that play a sound. It sees what is selected in the list, so "more like this one" works, and it can add sounds to a collection when asked. It has no access to files, the shell or the web: only search, the list and collections.
+
+Every chat is saved (in `data/chats.db`, apart from the index). History in the panel lists past chats; open one to read it, bring its picks back into the list, or carry on where it left off. New chat starts a fresh one, and the app reopens on the chat you were last in.
 
 It runs through the Claude Agent SDK on your own Claude subscription, using the Claude Code sign-in on this Mac, and counts against that plan's usage limits. On a Mac where Claude Code has never been signed in, do it once:
 
