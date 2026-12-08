@@ -1,5 +1,6 @@
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import { initChat } from "./chat";
+import { initSuggest } from "./suggest";
 import { api, type Collection, type Facets, type Library, type Row, type SearchResult } from "./api";
 import { Waveform } from "./waveform";
 
@@ -13,7 +14,7 @@ const els = {
   q: $<HTMLInputElement>("q"), count: $("count"), rows: $("rows"), empty: $("empty"),
   category: $<HTMLSelectElement>("f-category"), library: $<HTMLSelectElement>("f-library"),
   duration: $<HTMLSelectElement>("f-duration"), channels: $<HTMLSelectElement>("f-channels"),
-  commercial: $<HTMLInputElement>("f-commercial"), collections: $("collections"),
+  commercial: $<HTMLInputElement>("f-commercial"), collections: $("collections"), sort: $<HTMLSelectElement>("f-sort"),
   play: $<HTMLButtonElement>("btn-play"), time: $("time"), loop: $<HTMLInputElement>("c-loop"),
   mono: $<HTMLInputElement>("c-mono"), auto: $<HTMLInputElement>("c-auto"), vol: $<HTMLInputElement>("c-vol"),
   rate: $<HTMLInputElement>("c-rate"), rateLabel: $("rate-label"), 
@@ -69,7 +70,7 @@ function searchParams(offset: number) {
   return {
     q: els.q.value.trim() ? els.q.value : "", mode: els.mode.value, category: els.category.value, source_id: els.library.value,
     commercial_only: els.commercial.checked, min_duration: min, max_duration: max, channels: els.channels.value,
-    collection_id: collectionId, include_duplicates: collectionId !== null, limit: PAGE, offset,
+    collection_id: collectionId, include_duplicates: collectionId !== null, limit: PAGE, offset, sort: els.sort.value,
   };
 }
 
@@ -125,13 +126,16 @@ function showEmpty(msg: string) {
   els.empty.hidden = false;
 }
 
+/** True when the text shown as the description came from a suggestion. */
+const descSuggested = (r: Row) => !!r.suggested?.includes(r.description ? "description" : "keywords");
+
 function rowHtml(r: Row, i: number): string {
   const cat = [r.category, r.subcategory].filter(Boolean).join(" · ");
   return `<div class="row${i === sel ? " sel" : ""}${picked.has(i) ? " picked" : ""}" data-i="${i}" draggable="true">
     <span class="star${r.fav ? " on" : ""}" data-star title="Favorite (F)">★</span>
     <span class="name" title="${esc(r.path)}">${esc(r.name)}</span>
-    <span class="desc" title="${esc(r.description)}">${esc(r.description || r.keywords || "")}</span>
-    <span class="cat">${esc(cat)}</span>
+    <span class="desc${descSuggested(r) ? " sug" : ""}" title="${descSuggested(r) ? "Suggested, not from the library's maker: " : ""}${esc(r.description)}">${esc(r.description || r.keywords || "")}</span>
+    <span class="cat${r.suggested?.includes("category") ? " sug" : ""}"${r.suggested?.includes("category") ? ' title="Suggested category"' : ""}>${esc(cat)}</span>
     <span class="lib"><i class="dot ${licenseClass(r.commercial_use)}" title="${licenseText(r.commercial_use)}"></i>${esc(r.library)}</span>
     <span class="num">${r.error ? "unreadable" : fmtTime(r.duration)}</span>
     <span class="num fmt">${esc(fmtFormat(r))}</span>
@@ -223,12 +227,28 @@ function loadSound(r: Row, play: boolean) {
   loadSoundMedia(r, play);
 }
 
+const NOTES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+/** The measured properties in a few words: "−18 dB · A2 (110 Hz) · bright · sharp attack". */
+function measured(r: Row): string {
+  if (r.loudness === null || r.loudness === undefined) return "";
+  const parts = [`${r.loudness.toFixed(0).replace("-", "−")} dB`];
+  if (r.pitch && (r.tonal ?? 0) >= 0.6) {
+    const n = Math.round(69 + 12 * Math.log2(r.pitch / 440));
+    parts.push(`${NOTES[((n % 12) + 12) % 12]}${Math.floor(n / 12) - 1} (${r.pitch.toFixed(0)} Hz)`);
+  }
+  const b = r.brightness ?? 0;
+  if (b < 700) parts.push("dark"); else if (b > 4500) parts.push("bright");
+  if (r.attack !== null && r.attack !== undefined) { if (r.attack <= 8) parts.push("sharp attack"); else if (r.attack >= 150) parts.push("slow attack"); }
+  return parts.join(" · ");
+}
+
 function renderNow(r: Row) {
   els.nowName.textContent = r.name;
-  els.nowDesc.textContent = r.description || r.keywords || "";
+  els.nowDesc.textContent = (descSuggested(r) ? "Suggested: " : "") + (r.description || r.keywords || "");
   els.nowMeta.innerHTML = [
-    r.cat_id && `<b>${esc(r.cat_id)}</b>`, esc([r.category, r.subcategory].filter(Boolean).join(" · ")),
-    esc(fmtFormat(r)), fmtTime(r.duration),
+    r.cat_id && `<b>${esc(r.cat_id)}</b>`,
+    esc([r.category, r.subcategory].filter(Boolean).join(" · ")) + (r.suggested?.includes("category") ? " (suggested)" : ""),
+    esc(fmtFormat(r)), fmtTime(r.duration), measured(r) && `<span title="Measured: level of the audible part, pitch if it has one, brightness, attack">${measured(r)}</span>`,
     `<span class="lic ${licenseClass(r.commercial_use)}">${esc(r.library)} — ${licenseText(r.commercial_use)}</span>`,
     r.used_in && `<span class="used">Used in ${esc(r.used_in)}</span>`,
   ].filter(Boolean).join("<span class='sep'>|</span>");
@@ -454,6 +474,7 @@ async function pollStatus() {
   try {
     const s = await api.status();
     dragIcon = s.drag_icon;
+    suggestions.setCount(s.suggestions);
     const em = s.embeddings;
     els.mode.hidden = !em.ready;
     const sc = s.scan;
@@ -464,7 +485,9 @@ async function pollStatus() {
       els.scanStatus.textContent = sc.error ? `Scan failed: ${sc.error}`
         : em.error ? `Sound matching unavailable: ${em.error}`
         : em.loading ? "Loading sound-matching model…"
-        : em.embedded > 0 && em.embedded < em.total ? `Sound matching covers ${em.embedded.toLocaleString()} of ${em.total.toLocaleString()} sounds` : "";
+        // A few files can never be read, so "all" is never quite reached: stay quiet from 99% up.
+        : em.embedded > 0 && em.embedded < em.total * 0.99 ? `Sound matching covers ${em.embedded.toLocaleString()} of ${em.total.toLocaleString()} sounds`
+        : s.features.measured > 0 && s.features.measured < s.features.total * 0.99 ? `Measured ${s.features.measured.toLocaleString()} of ${s.features.total.toLocaleString()} sounds` : "";
       if (scanWasRunning) { await refreshFacets(); void runSearch(); toast("Scan finished"); }
     }
     scanWasRunning = sc.running;
@@ -474,6 +497,19 @@ async function pollStatus() {
     return false;
   }
 }
+
+// ---------------------------------------------------------------- match a file, suggestions
+$("btn-match").addEventListener("click", async () => {
+  try {
+    const { path } = await api.pickFile("audio");
+    if (path) setSimilar({ label: `Like: ${path.split("/").pop()}`, run: () => api.similarFile(path, els.commercial.checked) });
+  } catch (e) { toast((e as Error).message); }
+});
+const suggestions = initSuggest({
+  play: (id) => api.files([id]).then((res) => { if (res.results[0]) loadSound(res.results[0], true); }, (e) => toast(e.message)),
+  changed: () => { void refreshFacets(); void runSearch(); void pollStatus(); },
+  toast,
+});
 
 // ---------------------------------------------------------------- assistant
 const chat = initChat({
@@ -496,7 +532,7 @@ els.q.addEventListener("input", () => {
   debounce = window.setTimeout(runSearch, 80);
 });
 els.similarChip.addEventListener("click", () => setSimilar(null));
-for (const el of [els.category, els.library, els.duration, els.channels, els.commercial, els.mode]) el.addEventListener("change", () => void runSearch());
+for (const el of [els.category, els.library, els.duration, els.channels, els.commercial, els.mode, els.sort]) el.addEventListener("change", () => void runSearch());
 
 els.rows.addEventListener("click", (e) => {
   const t = e.target as HTMLElement;

@@ -21,9 +21,31 @@ SELECT f.id, f.path, f.name, f.ext, f.duration, f.sample_rate, f.bit_depth, f.ch
        s.id AS source_id, s.name AS library, {LICENSE_SQL} AS commercial_use, m.user_edited,
        (SELECT group_concat(u.project, ', ') FROM usage u WHERE u.file_id = f.id) AS used_in,
        EXISTS (SELECT 1 FROM collection_items ci WHERE ci.file_id = f.id AND ci.collection_id = {FAVORITES_ID}) AS fav,
-       EXISTS (SELECT 1 FROM usage u WHERE u.file_id = f.id) AS used
+       EXISTS (SELECT 1 FROM usage u WHERE u.file_id = f.id) AS used,
+       -- which of its fields were filled in from a suggestion and not yet confirmed, e.g. "category,keywords"
+       CASE WHEN m.auto_description = 1 THEN (SELECT g.applied FROM suggestions g
+            WHERE g.file_id = f.id AND g.state = 'applied') END AS suggested,
+       x.loudness, x.peak, x.brightness, x.pitch, x.tonal, x.attack
 """
-_JOINS = " LEFT JOIN metadata m ON m.file_id = f.id LEFT JOIN sources s ON s.id = f.source_id "
+_JOINS = (" LEFT JOIN metadata m ON m.file_id = f.id LEFT JOIN sources s ON s.id = f.source_id "
+          "LEFT JOIN features x ON x.file_id = f.id ")
+
+# Orderings by a measured property (features.py): name -> (row key, SQL column, descending).
+# Sounds that have not been measured, or have no pitch, go last.
+SORTS = {
+    "loudest": ("loudness", "x.loudness", True), "quietest": ("loudness", "x.loudness", False),
+    "brightest": ("brightness", "x.brightness", True), "darkest": ("brightness", "x.brightness", False),
+    "highest": ("pitch", "x.pitch", True), "lowest": ("pitch", "x.pitch", False),
+    "sharpest": ("attack", "x.attack", False), "softest": ("attack", "x.attack", True),
+    "longest": ("duration", "f.duration", True), "shortest": ("duration", "f.duration", False),
+}
+TONAL = 0.6   # features.TONAL: from here up a sound counts as pitched
+
+
+def sort_rows(rows: list[dict], sort: str) -> list[dict]:
+    key, _col, desc = SORTS[sort]
+    have = sorted((r for r in rows if r.get(key) is not None), key=lambda r: r[key], reverse=desc)
+    return have + [r for r in rows if r.get(key) is None]
 
 
 @dataclass
@@ -37,6 +59,17 @@ class Filters:
     sample_rate: int | None = None
     collection_id: int | None = None
     include_duplicates: bool = False
+    sort: str | None = None          # a key of SORTS; None ranks by relevance
+    pitched: bool | None = None      # True: only sounds with one clear pitch; False: only unpitched ones
+    min_pitch: float | None = None   # Hz
+    max_pitch: float | None = None
+
+    @property
+    def order(self) -> str | None:
+        if self.sort not in SORTS:
+            return None
+        _key, col, desc = SORTS[self.sort]
+        return f"{col} IS NULL, {col} {'DESC' if desc else 'ASC'}"
 
     def sql(self) -> tuple[str, list]:
         where, args = ["f.missing = 0"], []
@@ -58,6 +91,15 @@ class Filters:
                 args.append(self.channels)
         if self.sample_rate is not None:
             where.append("f.sample_rate = ?"); args.append(self.sample_rate)
+        pitched = True if self.sort in ("highest", "lowest") or self.min_pitch or self.max_pitch else self.pitched
+        if pitched is True:
+            where.append(f"x.pitch IS NOT NULL AND x.tonal >= {TONAL}")
+        elif pitched is False:
+            where.append("x.file_id IS NOT NULL AND x.pitch IS NULL AND x.tonal < 0.4")
+        if self.min_pitch:
+            where.append("x.pitch >= ?"); args.append(self.min_pitch)
+        if self.max_pitch:
+            where.append("x.pitch <= ?"); args.append(self.max_pitch)
         if self.collection_id is not None:
             where.append("EXISTS (SELECT 1 FROM collection_items c WHERE c.file_id = f.id AND c.collection_id = ?)")
             args.append(self.collection_id)
@@ -98,6 +140,7 @@ def search(conn: sqlite3.Connection, q: str, filters: Filters | None = None, lim
     if not match:
         total = conn.execute(f"SELECT count(*) FROM files f {_JOINS} WHERE {where}", args).fetchone()[0]
         order = "fav DESC, f.name COLLATE NOCASE" if filters.collection_id is None else "f.name COLLATE NOCASE"
+        order = f"{filters.order}, {order}" if filters.order else order
         rows = conn.execute(f"{_SELECT} FROM files f {_JOINS} WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
                             args + [limit, offset]).fetchall()
         return {"total": total, "mode": "browse", "results": [dict(r) for r in rows]}
@@ -108,7 +151,8 @@ def search(conn: sqlite3.Connection, q: str, filters: Filters | None = None, lim
         # bm25 is negative (lower is better); favorites and previously used sounds get a small boost.
         rows = conn.execute(
             f"""{_SELECT}, bm25(files_fts, {_WEIGHTS}) AS score {base}
-                ORDER BY score * (1.0 + 0.2 * fav + 0.1 * used) LIMIT ? OFFSET ?""",
+                ORDER BY {filters.order + ',' if filters.order else ''} score * (1.0 + 0.2 * fav + 0.1 * used)
+                LIMIT ? OFFSET ?""",
             [expr] + args + [limit, offset]).fetchall()
         return total, rows
 
@@ -169,7 +213,9 @@ def hybrid(conn: sqlite3.Connection, q: str, filters: Filters, limit: int, offse
     in each list it appears in, so exact names and good-sounding matches both rise."""
     kw = search(conn, q, filters, POOL, 0)
     vec = relevant(index.search(qvec, allowed_ids(conn, filters), POOL), HYBRID_FLOOR, HYBRID_MARGIN)
-    if not vec:
+    if not vec or filters.sort in SORTS:
+        # Sorted by a property: every sound that has the words, in that order (sound-alikes without the words
+        # would have no place in such a list).
         return search(conn, q, filters, limit, offset)
     score: dict[int, float] = {}
     for rank, r in enumerate(kw["results"] if kw["mode"] == "all" else []):
@@ -196,6 +242,8 @@ def by_vector(conn: sqlite3.Connection, qvec, filters: Filters, limit: int, inde
         if fid in rows:
             rows[fid].update(similarity=round(s, 4), match_start=start)
             out.append(rows[fid])
+    if filters.sort in SORTS:
+        out = sort_rows(out, filters.sort)
     return {"total": len(out), "mode": "similar", "results": out}
 
 

@@ -10,6 +10,21 @@ export interface Row {
   source_id: number | null; library: string | null; commercial_use: number | null;
   fav: number; used: number; error: string | null;
   match_start?: number | null; similarity?: number; user_edited?: number | null; used_in?: string | null;
+  /** The fields filled in from a suggestion, not by the library's maker, e.g. "category,keywords". */
+  suggested?: string | null;
+  // Measured properties; null until the file has been analysed.
+  loudness?: number | null; peak?: number | null; brightness?: number | null;
+  pitch?: number | null; tonal?: number | null; attack?: number | null;
+}
+export interface Suggestion {
+  file_id: number; name: string; library: string | null; duration: number | null;
+  category: string | null; subcategory: string | null; description: string | null; keywords: string | null;
+  basis: "name" | "sound"; score: number | null; state: string; has_category: string | null;
+}
+export interface SuggestionSummary {
+  name: { new: number; applied: number; rejected: number };
+  sound: { new: number; applied: number; rejected: number; new_likely: number };
+  waiting: number; likely_score: number;
 }
 export interface SearchResult { total: number; mode: "browse" | "all" | "any" | "error" | "hybrid" | "similar"; results: Row[] }
 export interface Library {
@@ -24,6 +39,7 @@ export interface Facets {
 export interface Status {
   embeddings: { model: string | null; embedded: number; total: number; ready: boolean; loading: boolean; error: string | null };
   files: number; roots: { id: number; path: string; source: string }[]; drag_icon: string;
+  features: { measured: number; total: number }; suggestions: number;
   scan: { running: boolean; phase: string | null; root: string | null; done: number; total: number; error: string | null };
 }
 
@@ -50,6 +66,15 @@ export const api = {
   peaks: (id: number, signal?: AbortSignal) => req<{ duration: number; peaks: number[] }>(`/file/${id}/peaks`, { signal }),
   dragPath: (id: number) => req<{ path: string }>(`/file/${id}/drag`),
   reveal: (id: number) => req(`/file/${id}/reveal`, json("POST")),
+  /** Library sounds that sound like any audio file on this Mac. */
+  similarFile: (path: string, commercial_only: boolean) =>
+    req<SearchResult>("/similar-file", json("POST", { path, commercial_only, limit: 200 })),
+  /** Opens the Mac's file picker; null when cancelled. */
+  pickFile: (kind: "audio" | "video") => req<{ path: string | null }>("/pick-file", json("POST", { kind })),
+  suggestions: (basis: string, state: string) =>
+    req<{ summary: SuggestionSummary; rows: Suggestion[] }>(`/suggestions?basis=${basis}&state=${state}&limit=300`),
+  suggestionsDo: (what: "apply" | "undo" | "reject", body: { ids?: number[]; basis?: string; min_score?: number }) =>
+    req<{ changed: number }>(`/suggestions/${what}`, json("POST", body)),
   /** Tell the backend what was done with sounds, for the assistant; failures do not matter. */
   activity: (ids: number[], kind: "played" | "dragged") => void req("/activity", json("POST", { ids, kind })).catch(() => null),
   files: (ids: number[]) => req<SearchResult>(`/files?ids=${ids.join(",")}`),

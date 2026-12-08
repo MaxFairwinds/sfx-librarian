@@ -39,7 +39,7 @@ def counts(conn: sqlite3.Connection) -> dict:
 def embed_all(model_name: str | None = None, limit: int | None = None,
               progress: Callable[[dict], None] | None = None, stop: threading.Event | None = None) -> dict:
     """Embed every file that has no vector yet. Safe to interrupt and re-run."""
-    from . import clap
+    from . import clap, features
 
     db.init()
     conn = db.connect()
@@ -72,35 +72,45 @@ def embed_all(model_name: str | None = None, limit: int | None = None,
 
         def load(row):
             try:
-                return row["id"], clap.load_windows(row["path"]), None
+                windows = clap.load_windows(row["path"])
+                # The audio is in hand, so take the measured properties in the same pass.
+                return row["id"], windows, None, features.measure([w for _, w in windows]) if windows else None
             except Exception as e:
-                return row["id"], [], str(e)[:200]
+                return row["id"], [], str(e)[:200], None
 
         chunk = 32
         with ThreadPoolExecutor(max_workers=4) as pool:  # decode + resample off the model's thread
             for i in range(0, len(todo), chunk):
                 if stop and stop.is_set():
                     break
-                for file_id, windows, err in pool.map(load, todo[i:i + chunk]):
+                writes: list[tuple[str, tuple]] = []   # written together below: the index is not held locked while the model runs
+                for file_id, windows, err, measured in pool.map(load, todo[i:i + chunk]):
                     if not windows:
-                        conn.execute("INSERT OR REPLACE INTO embed_errors (file_id, model, error) VALUES (?,?,?)",
-                                     (file_id, model_name, err or "no audio"))
+                        writes.append(("INSERT OR REPLACE INTO embed_errors (file_id, model, error) VALUES (?,?,?)",
+                                       (file_id, model_name, err or "no audio")))
                         totals["failed"] += 1
                         continue
                     try:
                         vec, segs = clap.file_vectors(model, windows)
                     except Exception as e:
-                        conn.execute("INSERT OR REPLACE INTO embed_errors (file_id, model, error) VALUES (?,?,?)",
-                                     (file_id, model_name, str(e)[:200]))
+                        writes.append(("INSERT OR REPLACE INTO embed_errors (file_id, model, error) VALUES (?,?,?)",
+                                       (file_id, model_name, str(e)[:200])))
                         totals["failed"] += 1
                         continue
                     rows = [(file_id, FILE_VEC, model_name, vec.tobytes())]
                     if len(segs) > 1 and segs[-1][0] + clap.WINDOW >= clap.SEGMENT_MIN:
                         rows += [(file_id, float(s), model_name, v.tobytes()) for s, v in segs]
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO embeddings (file_id, seg_start, model, vec) VALUES (?,?,?,?)", rows)
+                    writes += [("INSERT OR REPLACE INTO embeddings (file_id, seg_start, model, vec) VALUES (?,?,?,?)", r)
+                               for r in rows]
+                    writes.append((f"INSERT OR REPLACE INTO features (file_id, {', '.join(features.COLUMNS)}) "
+                                   f"VALUES (?{',?' * len(features.COLUMNS)})",
+                                   tuple([file_id] + [(measured or {}).get(k) for k in features.COLUMNS])))
                     totals["embedded"] += 1
-                conn.commit()
+
+                def save():
+                    for sql, args in writes:
+                        conn.execute(sql, args)
+                db.write(conn, save)
                 totals["seconds"] = round(time.time() - t0, 1)
                 report({"phase": "embedding", "done": min(i + chunk, len(todo)), "total": len(todo),
                         "seconds": totals["seconds"]})
@@ -240,7 +250,7 @@ class QueryModel:
                 self._cache.popitem(last=False)
             return v
 
-    def audio(self, path: str, start: float, end: float) -> np.ndarray:
+    def audio(self, path: str, start: float | None = None, end: float | None = None) -> np.ndarray:
         from . import clap
 
         with self._lock:

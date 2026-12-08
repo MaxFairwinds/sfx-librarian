@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import assistant, audio, config, curate, db, ingest, vectors
+from . import assistant, audio, config, curate, db, features, ingest, suggest, vectors
 from . import search as searchmod
 
 app = FastAPI(title="SFX Library Manager", docs_url="/api-docs")
@@ -59,27 +59,35 @@ def _on_disk(row) -> str:
 # --- search -------------------------------------------------------------------
 
 def _filters(category, source_id, commercial_only, min_duration, max_duration, channels, sample_rate,
-             collection_id, include_duplicates) -> searchmod.Filters:
+             collection_id, include_duplicates, sort=None, pitched=None, min_pitch=None, max_pitch=None
+             ) -> searchmod.Filters:
+    if sort and sort not in searchmod.SORTS:
+        raise HTTPException(400, f"sort must be one of: {', '.join(searchmod.SORTS)}")
     return searchmod.Filters(category, source_id, commercial_only, min_duration, max_duration, channels, sample_rate,
-                             collection_id, include_duplicates)
+                             collection_id, include_duplicates, sort or None, pitched, min_pitch, max_pitch)
 
 
 @app.get("/search")
 def search(q: str = "", mode: str = "auto", category: str | None = None, source_id: int | None = None,
            commercial_only: bool = False, min_duration: float | None = None, max_duration: float | None = None,
            channels: int | None = None, sample_rate: int | None = None, collection_id: int | None = None,
-           include_duplicates: bool = False, limit: int = 100, offset: int = 0, meaning: str | None = None):
-    """mode: auto (keywords + meaning when embeddings exist), keyword, or semantic (meaning only).
+           include_duplicates: bool = False, limit: int = 100, offset: int = 0, meaning: str | None = None,
+           sort: str | None = None, pitched: bool | None = None, min_pitch: float | None = None,
+           max_pitch: float | None = None):
+    """sort: order by a measured property instead of relevance (loudest, quietest, brightest, darkest, highest,
+    lowest, sharpest, softest, longest, shortest). pitched / min_pitch / max_pitch (Hz) filter on pitch.
+    mode: auto (keywords + meaning when embeddings exist), keyword, or semantic (meaning only).
     meaning: optional sentence describing the sound; matched by CLAP in place of q, which then only supplies
     the keywords. Used by the spotting script, which has both a few keywords and a description per cue."""
     f = _filters(category, source_id, commercial_only, min_duration, max_duration, channels, sample_rate,
-                 collection_id, include_duplicates)
+                 collection_id, include_duplicates, sort, pitched, min_pitch, max_pitch)
     limit, offset = max(1, min(limit, 500)), max(0, offset)
     with conn() as c:
         described = (meaning or "").strip() or q.strip()
         if mode != "keyword" and described and _semantic(c):
             qvec = qmodel.text(described)
-            if mode == "semantic":
+            # Sorted by a property with a description given: the sounds that fit the description, in that order.
+            if mode == "semantic" or (f.sort and (meaning or "").strip()):
                 res = searchmod.by_vector(c, qvec, f, searchmod.POOL, vindex)
                 res["results"] = res["results"][offset:offset + limit]
                 return res
@@ -100,6 +108,44 @@ def similar(file_id: int, category: str | None = None, source_id: int | None = N
         if qvec is None:
             raise HTTPException(409, "This sound has no embedding yet. Run `sfx embed` to build them.")
         return searchmod.by_vector(c, qvec, f, max(1, min(limit, 500)), vindex, exclude=file_id, audio_query=True)
+
+
+class FileQuery(BaseModel):
+    path: str
+    commercial_only: bool = False
+    limit: int = 100
+
+
+@app.post("/similar-file")
+def similar_file(r: FileQuery):
+    """Library sounds that sound like an audio file from anywhere on this Mac (it need not be in the library).
+    A video works too: its sound track is used."""
+    path = os.path.realpath(os.path.expanduser(r.path.strip()))
+    if not os.path.isfile(path):
+        raise HTTPException(404, f"There is no file at {path}")
+    with conn() as c:
+        if not _semantic(c):
+            raise HTTPException(409, "The sound-matching model is still loading; try again in a moment."
+                                if qmodel.loading else "No embeddings yet. Run `sfx embed` to build them.")
+        try:
+            qvec = qmodel.audio(audio.readable(path), None, None)
+        except Exception as e:   # not audio, or a format neither libsndfile nor ffmpeg can read
+            raise HTTPException(400, f"Could not read {os.path.basename(path)} as audio: {str(e)[:200]}")
+        return searchmod.by_vector(c, qvec, searchmod.Filters(commercial_only=r.commercial_only),
+                                   max(1, min(r.limit, 500)), vindex, audio_query=True)
+
+
+class Pick(BaseModel):
+    kind: str = "audio"
+
+
+@app.post("/pick-file")
+def pick_file(body: Pick):
+    """Open the Mac's file picker; returns {"path": ...}, or {"path": null} when the user cancels."""
+    try:
+        return {"path": assistant.pick_file(body.kind)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.get("/facets")
@@ -431,11 +477,49 @@ def status():
         roots = [dict(r) for r in c.execute(
             "SELECT r.id, r.path, s.name AS source FROM roots r JOIN sources s ON s.id = r.source_id ORDER BY r.path")]
         emb = vectors.counts(c)
+        measured = features.counts(c)
+        waiting = c.execute("SELECT count(*) FROM suggestions WHERE state IN ('new', 'applied')").fetchone()[0]
         _semantic(c)
     emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading, error=qmodel.error)
-    # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files; 6: saved chats; 7: chat search, /activity).
-    return {"api": 7, "files": n, "roots": roots, "scan": _scan, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
-            "embeddings": emb}
+    # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files; 6: saved chats; 7: chat search, /activity;
+    # 8: sort and pitch filters, /similar-file, /pick-file, suggestions).
+    return {"api": 8, "files": n, "roots": roots, "scan": _scan, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
+            "embeddings": emb, "features": measured, "suggestions": waiting}
+
+
+# --- suggested details ----------------------------------------------------------
+
+@app.get("/suggestions")
+def suggestions(basis: str | None = None, state: str = "new", limit: int = 200, offset: int = 0):
+    """Suggested category, description and keywords for files that came without them (see suggest.py)."""
+    with conn() as c:
+        return {"summary": suggest.summary(c),
+                "rows": suggest.listing(c, basis or None, state, max(1, min(limit, 1000)), max(0, offset))}
+
+
+class SuggestionPick(BaseModel):
+    ids: list[int] | None = None
+    basis: str | None = None
+    min_score: float | None = None
+
+
+@app.post("/suggestions/apply")
+def suggestions_apply(body: SuggestionPick):
+    """Fill the empty fields of the chosen files from their suggestions. Marked as suggested until edited."""
+    with conn() as c:
+        return {"changed": suggest.apply(c, body.basis, body.min_score, body.ids)}
+
+
+@app.post("/suggestions/undo")
+def suggestions_undo(body: SuggestionPick):
+    with conn() as c:
+        return {"changed": suggest.undo(c, body.ids)}
+
+
+@app.post("/suggestions/reject")
+def suggestions_reject(body: SuggestionPick):
+    with conn() as c:
+        return {"changed": suggest.reject(c, body.ids or [])}
 
 
 class NewRoot(BaseModel):

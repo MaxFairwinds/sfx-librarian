@@ -80,9 +80,24 @@ Once some files are embedded, the search box matches by words and by meaning tog
 
 Vectors are stored in `index.db`. Run the embed on the fastest Mac (Apple silicon uses the GPU) and copy `index.db` to the other one. The first run downloads the model (about 800 MB) from Hugging Face. Set `SFX_DEVICE=cpu` or `mps` to override the device.
 
+## Measured properties, matching a file, suggested details
+
+```sh
+cd backend
+uv run sfx analyze                  # measure every sound once; resumable (about 3 files a second on the Intel Mac)
+uv run sfx suggest                  # write suggested details for files without them; resumable
+uv run sfx suggest --apply name     # or do this from the app's Suggestions window; --undo takes them out again
+```
+
+**Measured properties.** `analyze` reads each file once and stores its level (dB, of the audible part), peak, brightness (spectral centroid), pitch (when the sound has one steady pitch, 30 Hz to 5 kHz), how tonal it is, and attack time. `embed` measures them in the same pass, so new libraries need only `embed`. The Sort menu in the filter bar orders the list by them (loudest, quietest, brightest, darkest, lowest or highest pitch, sharpest or slowest attack, shortest, longest); with words in the search box it orders the sounds that have those words. Unmeasured sounds go last. The player shows the figures for the selected sound. They are signal measurements: a chord or a melody has no single pitch and shows none.
+
+**Match a file.** The "Match a file…" button opens a file picker; choose any audio file on this Mac (it need not be in the library; a video works too, its sound track is used) and the list shows the library sounds that sound like it.
+
+**Suggested details.** `suggest` writes a category, description and keywords for files that came without them. Where the file and folder names say what the sound is, Claude (Haiku, on the Claude subscription) reads the names and writes them out; files that differ only in numbers are done as one. Where the name says nothing ("Track 33"), Claude gets the descriptions of the library sounds it resembles and writes a cautious guess, scored by how well the wording fits the audio (0.25 and up is likely right). Sound-alikes are not used to pick categories for named files: across libraries they agree on the category only about a quarter of the time. Suggestions do nothing until applied in the Suggestions window (the button appears when there are some): applying fills only empty fields, shows them in italics, can be undone in one step, and is never written into the audio files. Editing a sound's details confirms them. Only file names, folder names and existing descriptions are sent to Anthropic for this, no audio.
+
 ## Assistant
 
-The Assistant button (or `A`) opens a chat with Claude on the right. Describe the sound you need; Claude searches the libraries with the same keyword and meaning search as the search box, puts its picks in the main list (click the chip above the list to go back to normal search), and answers with `#123` links that play a sound. It sees what is selected in the list, so "more like this one" works, and it can add sounds to a collection when asked. It has no access to files, the shell or the web: only search, the list, collections, and spotting a video you point it to.
+The Assistant button (or `A`) opens a chat with Claude on the right. Describe the sound you need; Claude searches the libraries with the same keyword and meaning search as the search box, puts its picks in the main list (click the chip above the list to go back to normal search), and answers with `#123` links that play a sound. It sees what is selected in the list, so "more like this one" works, and it can add sounds to a collection when asked. It can order and filter by the measured properties ("the punchiest", "a drone around 60 Hz"), and find library sounds like any audio file on this Mac (give the path, or it opens a file picker). It has no access to files, the shell or the web: only search, the list, collections, and spotting a video you point it to.
 
 Every chat is saved (in `data/chats.db`, apart from the index). History in the panel lists past chats; open one to read it, bring its picks back into the list, or carry on where it left off. New chat starts a fresh one, and the app reopens on the chat you were last in. The search box above the list finds chats by anything said in them (every word must occur) and opens the chat at the first message that has it; the pencil renames a chat.
 
@@ -149,7 +164,7 @@ The steps save their results, so a run that stops can be started again with the 
 
 ## API
 
-`GET /search` (`meaning=` matches a description by sound while `q` supplies the keywords), `GET /similar`, `GET /file/{id}`, `GET /file/{id}/audio`, `GET /file/{id}/peaks`, `GET /file/{id}/drag`, `POST /export-region`, `GET|POST /collections`, `PUT|DELETE /collections/{id}/files/{file_id}`, `PATCH /metadata`, `POST /write-back`, `POST /usage`, `GET /audit`, `POST /audit/export`, `PATCH /collections/{id}`, `POST /collections/{id}/mark-used`, `GET /sources`, `PATCH /sources/{id}`, `POST /roots`, `POST /scan`, `GET /status`. Interactive docs at `/api-docs`.
+`GET /search` (`meaning=` matches a description by sound while `q` supplies the keywords; `sort=`, `pitched=`, `min_pitch=`, `max_pitch=` use the measured properties), `POST /similar-file`, `POST /pick-file`, `GET /suggestions`, `POST /suggestions/apply|undo|reject`, `GET /similar`, `GET /file/{id}`, `GET /file/{id}/audio`, `GET /file/{id}/peaks`, `GET /file/{id}/drag`, `POST /export-region`, `GET|POST /collections`, `PUT|DELETE /collections/{id}/files/{file_id}`, `PATCH /metadata`, `POST /write-back`, `POST /usage`, `GET /audit`, `POST /audit/export`, `PATCH /collections/{id}`, `POST /collections/{id}/mark-used`, `GET /sources`, `PATCH /sources/{id}`, `POST /roots`, `POST /scan`, `GET /status`. Interactive docs at `/api-docs`.
 
 ## Notes
 

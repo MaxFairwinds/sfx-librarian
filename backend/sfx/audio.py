@@ -211,3 +211,28 @@ def export_region(file_id: int, path: str, start: float, end: float, sample_rate
         data = soxr.resample(data, sr, sample_rate, quality="VHQ")
     _write(out, np.clip(data, -1.0, 1.0), sample_rate, "PCM_24")
     return out
+
+
+def readable(path: str) -> str:
+    """A path libsndfile can read: the file itself, or a WAV copy of its sound made with ffmpeg (for video files
+    and formats such as m4a). The copy lives in the cache and is reused."""
+    try:
+        sf.info(path)
+        return path
+    except Exception:
+        pass
+    import hashlib
+    import subprocess
+
+    from . import video
+
+    st = os.stat(path)
+    key = hashlib.sha1(f"{path}|{st.st_size}|{int(st.st_mtime)}".encode()).hexdigest()[:16]
+    config.CACHE.mkdir(parents=True, exist_ok=True)
+    out = str(config.CACHE / f"ref-{key}.wav")
+    if not os.path.exists(out):
+        r = subprocess.run([video.ffmpeg(), "-v", "error", "-y", "-i", path, "-vn", "-ac", "2", "-ar", "48000", out],
+                           capture_output=True, text=True, errors="replace")
+        if r.returncode != 0 or not os.path.exists(out):
+            raise ValueError(r.stderr.strip()[:200] or "no sound in this file")
+    return out

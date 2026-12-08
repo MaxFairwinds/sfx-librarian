@@ -155,6 +155,51 @@ def cmd_stats(a):
             print(f"{r['n']:>7}  {r['name']}  ({lic})")
 
 
+def cmd_analyze(a):
+    from . import features
+
+    def progress(p):
+        rate = p["done"] / max(p["seconds"], 1e-6)
+        sys.stderr.write(f"\r{p['done']}/{p['total']} files, {rate:.1f}/s, "
+                         f"about {(p['total'] - p['done']) / max(rate, 1e-6) / 60:.0f} min left   ")
+        sys.stderr.flush()
+
+    if a.read:
+        print(", ".join(f"{k} {v}" for k, v in features.import_from(a.read).items()))
+        return
+    if a.to:
+        from . import config
+        t = features.measure_to(a.to, a.index or str(config.DB_PATH), a.workers, a.limit, progress, a.reverse)
+    else:
+        t = features.analyze_all(a.limit, progress)
+    sys.stderr.write("\n")
+    print(", ".join(f"{k} {v}" for k, v in t.items()))
+
+
+def cmd_suggest(a):
+    from . import db, suggest
+
+    if a.apply or a.undo:
+        db.init()
+        conn = db.connect()
+        if a.undo:
+            print(f"took {suggest.undo(conn)} applied suggestions out again")
+        else:
+            basis = None if a.apply == "all" else a.apply
+            n = suggest.apply(conn, basis=basis, min_score=suggest.LIKELY if a.apply == "sound" else None)
+            print(f"applied {n} suggestions")
+        return
+
+    def progress(p):
+        rate = p["done"] / max(p["seconds"], 1e-6)
+        sys.stderr.write(f"\r{p['done']}/{p['total']} items, about {(p['total'] - p['done']) / max(rate, 1e-6) / 60:.0f} min left   ")
+        sys.stderr.flush()
+
+    t = suggest.run(a.limit, a.model or suggest.MODEL, progress)
+    sys.stderr.write("\n")
+    print(", ".join(f"{k} {v}" for k, v in t.items()))
+
+
 def cmd_spot(a):
     from . import spot
 
@@ -212,6 +257,23 @@ def main():
     s.add_argument("query", nargs="+"); s.add_argument("--limit", type=int, default=20)
     s.add_argument("--commercial", action="store_true"); s.set_defaults(fn=cmd_search)
     s = sub.add_parser("stats", help="index totals per library"); s.set_defaults(fn=cmd_stats)
+    s = sub.add_parser("analyze", help="measure level, pitch, brightness and attack of every sound; resumable")
+    s.add_argument("--limit", type=int, help="measure at most this many files in this run")
+    s.add_argument("--to", metavar="FILE", help="on another Mac: write the measurements to FILE instead of the "
+                                                "index, which is only read")
+    s.add_argument("--index", help="with --to: the index to take the file list from (default: this Mac's)")
+    s.add_argument("--workers", type=int, default=8, help="with --to: how many files to measure at once")
+    s.add_argument("--reverse", action="store_true", help="with --to: start from the last library, not the first")
+    s.add_argument("--read", metavar="FILE", help="read measurements written with --to into this Mac's index")
+    s.set_defaults(fn=cmd_analyze)
+    s = sub.add_parser("suggest", help="suggest category, description and keywords for files without them "
+                                       "(Claude reads the names; sound-alikes for nameless tracks); resumable")
+    s.add_argument("--limit", type=int, help="at most this many items (groups of like-named files) in this run")
+    s.add_argument("--model", default=None, help="default claude-haiku-5-5, or SFX_SUGGEST_MODEL")
+    s.add_argument("--apply", choices=["name", "sound", "all"],
+                   help="put suggestions into the index: those read from names, the likely ones from sound, or all")
+    s.add_argument("--undo", action="store_true", help="take every applied suggestion out again")
+    s.set_defaults(fn=cmd_suggest)
     s = sub.add_parser("spot", help="video in, cue sheet with library candidates per cue out")
     s.add_argument("video")
     s.add_argument("--screenplay", help="text file; sent to the vision model as context")

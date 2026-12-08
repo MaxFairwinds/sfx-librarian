@@ -39,7 +39,7 @@ def write_back(conn: sqlite3.Connection, ids: list[int], dry_run: bool = False) 
     for file_id in ids:
         row = conn.execute(
             """SELECT f.id, f.path, f.name, m.cat_id, m.category, m.subcategory, m.fx_name, m.description, m.keywords,
-                      coalesce(m.library, s.name) AS library
+                      m.auto_description, coalesce(m.library, s.name) AS library
                FROM files f LEFT JOIN metadata m ON m.file_id = f.id LEFT JOIN sources s ON s.id = f.source_id
                WHERE f.id = ?""", (file_id,)).fetchone()
         if not row:
@@ -48,6 +48,9 @@ def write_back(conn: sqlite3.Connection, ids: list[int], dry_run: bool = False) 
         try:
             if not os.path.exists(row["path"]):
                 raise tagwrite.Skip("file is not on disk")
+            if row["auto_description"]:
+                # Guesses stay in the index; they go into the file only once someone has edited or confirmed them.
+                raise tagwrite.Skip("its details are suggestions; edit them to confirm first")
             changed = tagwrite.write(row["path"], {k: row[k] for k in tagwrite.FIELDS}, dry_run)
             res["status"] = ("would write" if dry_run else "written") if changed else "already up to date"
             if changed and not dry_run:
