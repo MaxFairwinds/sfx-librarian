@@ -161,7 +161,8 @@ def cmd_spot(a):
     sys.exit(spot.run(a.video, out=a.out, screenplay=a.screenplay, shot_list=a.shot_list, cues_file=a.cues,
                       candidates=a.candidates, cleared_only=a.cleared_only, start_tc=a.start_tc,
                       per_shot=a.frames_per_shot, model=a.model, collection=a.collection,
-                      copy_files=not a.no_files, redo=a.redo, shots_only=a.shots_only))
+                      copy_files=not a.no_files, redo=a.redo, shots_only=a.shots_only,
+                      describe_with=a.describe_with))
 
 
 def cmd_assistant_login(a):
@@ -223,6 +224,9 @@ def main():
     s.add_argument("--start-tc", help="timecode of the first frame, e.g. 01:00:00:00; default is the video's own, or zero")
     s.add_argument("--frames-per-shot", type=int, default=3)
     s.add_argument("--model", default="claude-opus-5-5", help="vision model that describes the shots")
+    s.add_argument("--describe-with", choices=["auto", "api", "subscription"], default="auto",
+                   help="how to reach Claude: the Anthropic API, or the Claude sign-in the in-app assistant uses "
+                        "(auto: the API when ANTHROPIC_API_KEY is set, otherwise the subscription)")
     s.add_argument("--collection", help="also put every candidate in this collection, to audition in the app")
     s.add_argument("--no-files", action="store_true", help="do not copy candidate sounds into the output folder")
     s.add_argument("--shots-only", action="store_true", help="stop after the shot breakdown; sends nothing anywhere")

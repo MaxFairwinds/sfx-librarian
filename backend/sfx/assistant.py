@@ -1,8 +1,10 @@
-"""Chat assistant for the app: Claude, run through the Claude Agent SDK, with this library's search as its tools.
+"""Chat assistant for the app: Claude, run through the Claude Agent SDK, with this library's search and spotting
+as its tools.
 
 The SDK runs the Claude Code program that ships inside the `claude-agent-sdk` package, and that program signs in
 the way Claude Code does on this Mac (the claude.ai subscription login), so no API key is involved. Claude gets no
-file, shell or web tools here: only the functions in `_tools` below.
+file, shell or web tools here: only the functions in `_tools` below. Two of them reach past the index: choose_video
+opens the Mac's file picker, and spot_video reads the chosen video and writes the spotting output folder.
 """
 from __future__ import annotations
 
@@ -10,8 +12,11 @@ import asyncio
 import json
 import os
 import sqlite3
+import subprocess
+import threading
 import time
 from contextlib import closing
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -40,6 +45,18 @@ user can audition them and drag them into Logic. Do this whenever you recommend 
 - my_activity lists the sounds the user actually dragged into Logic or listened to lately, and says which of them \
 were your picks. Use it when they refer to what they used or liked before ("like the ones I used last time"), and \
 to see what kind of sound they end up choosing. Search results also note sounds they have dragged before.
+
+Spotting a video:
+- When the user wants sounds for a video (a cut, a scene, a clip), use spot_video. It finds the shots, has Claude \
+look at still frames to list what needs sound (ambiences, effects, foley), searches the library for each cue, and \
+writes a cue sheet, markers and a REAPER project. It takes from under a minute to several minutes.
+- If they have not given the file's full path, call choose_video first: it opens a file picker on their Mac.
+- Before the first run on a video, tell the user in one sentence that still frames of it are sent to Anthropic to \
+be described, the same way this chat is. Do not ask for confirmation again if they already told you to go ahead.
+- Afterwards, say how many cues were found, name the collection the candidates are in and the output folder, and \
+list the cues briefly with the top candidate of each. Offer to dig further on any cue with your search tools.
+- For a scene described only in words (no video), do not use spot_video: work out the cues yourself, search for \
+each, and put the picks in the list or a collection.
 
 How to answer:
 - Refer to a sound by its id written as #123 followed by its name; the app turns #123 into a link that plays it.
@@ -192,6 +209,83 @@ def _my_activity(a: dict) -> str:
     return "\n".join(lines) or "Those sounds are no longer in the index."
 
 
+VIDEO_TYPES = {".mov", ".mp4", ".m4v", ".mxf", ".avi", ".mkv", ".webm", ".mpg", ".mpeg"}
+_spotting = threading.Lock()   # one video at a time
+_spot_stop: threading.Event | None = None   # set to abort the spotting in progress
+
+
+class _Stopped(Exception):
+    pass
+
+
+def _choose_video(_a: dict) -> str:
+    """Open the Mac's file picker and return the chosen path. Blocks until the user picks or cancels."""
+    script = ('tell application "System Events"\nactivate\n'
+              'set f to choose file with prompt "Choose the video to spot" of type {"public.movie"}\n'
+              'end tell\nreturn POSIX path of f')
+    try:
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        raise ValueError("Nobody chose a file within ten minutes.")
+    if r.returncode != 0:
+        raise ValueError("The user closed the file picker without choosing a video." if "-128" in r.stderr
+                         else f"The file picker could not be opened: {r.stderr.strip()[:200]}")
+    return f"The user chose: {r.stdout.strip()}"
+
+
+def _spot(a: dict, say, stop: threading.Event) -> str:
+    """Run the spotting pipeline on a video. `say(line)` reports progress; `stop` aborts at the next step."""
+    from . import spot
+    path = os.path.realpath(os.path.expanduser((a.get("video") or "").strip()))
+    if not os.path.isfile(path):
+        raise ValueError(f"There is no file at {path}. Ask for the full path, or call choose_video.")
+    if Path(path).suffix.lower() not in VIDEO_TYPES:
+        raise ValueError(f"{Path(path).name} does not look like a video file.")
+    texts = {}
+    for key in ("screenplay", "shot_list"):
+        if a.get(key):
+            texts[key] = os.path.expanduser(a[key])
+            if not os.path.isfile(texts[key]):
+                raise ValueError(f"There is no file at {texts[key]}.")
+    if not _spotting.acquire(blocking=False):
+        raise ValueError("Another video is being spotted right now; wait for it to finish.")
+    stem = Path(path).stem
+    out = config.HOME / "spotting" / spot._safe(stem)
+    collection = (a.get("collection") or f"Spot: {stem}").strip()[:80]
+    lines: list[str] = []
+
+    def log(line=""):
+        if stop.is_set():
+            raise _Stopped()
+        for part in str(line).splitlines():
+            if part.strip():
+                lines.append(part.strip())
+                say(part.strip())
+
+    try:
+        code = spot.run(path, out=str(out), screenplay=texts.get("screenplay"), shot_list=texts.get("shot_list"),
+                        candidates=max(1, min(int(a.get("candidates") or 5), 10)),
+                        cleared_only=bool(a.get("cleared_only")), start_tc=a.get("start_timecode") or None,
+                        collection=collection, redo=bool(a.get("redo")), describe_with="subscription", log=log)
+    except _Stopped:
+        return "Stopped. What was finished is saved; running it again picks up from there."
+    except Exception as e:   # a video ffmpeg cannot read, a full disk, the local API going away
+        raise ValueError(f"Spotting failed: {e}") from e
+    finally:
+        _spotting.release()
+    if code != 0:
+        raise ValueError("Spotting did not finish:\n" + "\n".join(lines[-6:]))
+    sheet = json.loads((out / "cue_sheet.json").read_text())
+    report = [f"Spotted {Path(path).name}: {len(sheet['cues'])} cues. Every candidate is in the collection "
+              f"{collection!r}. Output folder: {out} (cue_sheet.csv, markers.mid, spotting.rpp, candidates/).",
+              "" if sheet["search_by_meaning"] else "Candidates were matched by keywords only.",
+              "Cues (number, timecode, kind, title: candidates best first):"]
+    for c in sheet["cues"]:
+        cands = "; ".join(f"#{k['file_id']} {k['name']}" for k in c["candidates"][:3]) or "no candidates found"
+        report.append(f"{c['id']:03d} {c['timecode_in']} {c['kind']} {c['title']}: {cands}")
+    return "\n".join(filter(None, report))
+
+
 _NUM, _STR, _IDS = {"type": "number"}, {"type": "string"}, {"type": "array", "items": {"type": "integer"}}
 
 
@@ -213,6 +307,19 @@ def _tools(emit):
             return _text("None of those ids exist.", error=True)
         emit({"type": "show", "ids": [r["id"] for r in rows], "title": (args.get("title") or "Assistant picks")[:80]})
         return _text(f"The app's list now shows these {len(rows)} sounds.")
+
+    async def spot_video(args):
+        global _spot_stop
+        loop, stop = asyncio.get_running_loop(), threading.Event()
+        _spot_stop = stop
+        say = lambda line: loop.call_soon_threadsafe(emit, {"type": "tool", "label": f"Spotting: {line[:110]}"})
+        try:
+            out = await wrap(lambda a: _spot(a, say, stop))(args)
+        except asyncio.CancelledError:   # the user pressed Stop or started a new chat
+            stop.set()
+            raise
+        emit({"type": "refresh"})
+        return out
 
     async def collect(args):
         out = await wrap(_collect)(args)
@@ -246,6 +353,21 @@ def _tools(emit):
                  "days": {**_NUM, "description": "How far back to look (default 30)."},
                  "picks_only": {"type": "boolean", "description": "Only sounds you put in the list in some chat."},
                  "limit": {"type": "integer"}}})(wrap(_my_activity)),
+        tool("choose_video", "Open a file picker on the user's Mac so they can choose a video; returns its path.",
+             {"type": "object", "properties": {}})(wrap(_choose_video)),
+        tool("spot_video", "Spot a video: list what needs sound from its picture and find library candidates for "
+             "each cue. Writes a cue sheet, markers and a REAPER project, and puts the candidates in a collection.",
+             {"type": "object", "properties": {
+                 "video": {**_STR, "description": "Full path of the video file."},
+                 "collection": {**_STR, "description": "Collection for the candidates (default \"Spot: <video name>\")."},
+                 "start_timecode": {**_STR, "description": "Timecode of the first frame, e.g. 01:00:00:00."},
+                 "screenplay": {**_STR, "description": "Path of a text file with the screenplay, if the user has one."},
+                 "shot_list": {**_STR, "description": "Path of a text file with the shot list, if the user has one."},
+                 "candidates": {"type": "integer", "description": "Candidates per cue (default 5)."},
+                 "cleared_only": {"type": "boolean", "description": "Only libraries cleared for commercial use."},
+                 "redo": {"type": "boolean", "description": "Describe the video again instead of reusing the cues "
+                                                           "saved by an earlier run. Only when the user asks."}},
+              "required": ["video"]})(spot_video),
         tool("show_sounds", "Put sounds in the app's main list, in the order given, so the user can audition and "
              "drag them.", {"type": "object", "properties": {
                  "sound_ids": _IDS, "title": {**_STR, "description": "A few words naming the list."}},
@@ -262,7 +384,8 @@ def _activity(name: str, a: dict) -> str:
     if what == "search_sounds":
         return "Searching: " + " · ".join(str(a[k]) for k in ("query", "meaning") if a.get(k))
     return {"similar_sounds": f"Finding sounds like #{a.get('sound_id')}", "sound_details": "Reading details",
-            "library_overview": "Looking over the libraries", "my_activity": "Checking what you used", "show_sounds": "Putting picks in the list",
+            "library_overview": "Looking over the libraries", "my_activity": "Checking what you used",
+            "choose_video": "Waiting for you to choose a video", "spot_video": "Spotting the video", "show_sounds": "Putting picks in the list",
             "add_to_collection": f"Adding to {a.get('collection')}"}.get(what, what)
 
 
@@ -397,6 +520,7 @@ class Conversation:
             setting_sources=[],                         # ignore the user's Claude Code settings, memory and plugins
             strict_mcp_config=True,                     # and any MCP servers or connectors configured elsewhere
             extra_args={"no-session-persistence": None},
+            env={"MCP_TOOL_TIMEOUT": "7200000"},        # spotting a long video is one tool call that runs for minutes
         )
 
     async def _run(self):
@@ -442,11 +566,15 @@ class Conversation:
                     self._end({"type": "done"})
 
     async def stop(self):
+        if _spot_stop is not None:
+            _spot_stop.set()
         if self.out is not None and self.client is not None:
             self.stopped = True
             await self.client.interrupt()
 
     def close(self):
+        if _spot_stop is not None:
+            _spot_stop.set()
         self.task.cancel()
 
 

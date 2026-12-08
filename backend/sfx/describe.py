@@ -1,7 +1,8 @@
 """The vision step of spotting: still frames per shot go to Claude, which lists what needs sound.
 
-This is the only part of the app that sends anything off this Mac: the frames, and the screenplay
-and shot list when given, go to the Anthropic API. It runs only when `sfx spot` is asked to describe.
+The frames, and the screenplay and shot list when given, go to Anthropic. It runs only when a video is
+spotted without a cue file. Two ways to reach Claude: the Anthropic API (needs an API key or `ant auth login`),
+or the Claude Code sign-in the in-app assistant uses (the claude.ai subscription), through the Agent SDK.
 """
 from __future__ import annotations
 
@@ -86,6 +87,48 @@ def batches(shots: list[dict], max_images: int = 24, max_shots: int = 10) -> lis
     return out
 
 
+def _on_subscription(system: str, content: list[dict], model: str) -> tuple[list[dict], dict]:
+    """One request through the Agent SDK, signed in the way the in-app assistant is. Returns (cues, usage)."""
+    import asyncio
+
+    from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, query
+
+    from . import config
+
+    async def prompt():
+        yield {"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": None}
+
+    async def ask():
+        config.HOME.mkdir(parents=True, exist_ok=True)
+        options = ClaudeAgentOptions(
+            model=model, system_prompt=system, cwd=str(config.HOME), tools=[], permission_mode="dontAsk",
+            setting_sources=[], strict_mcp_config=True, output_format={"type": "json_schema", "schema": SCHEMA},
+            extra_args={"no-session-persistence": None})
+        result = None
+        async for msg in query(prompt=prompt(), options=options):
+            if isinstance(msg, ResultMessage):
+                result = msg
+        return result
+
+    try:
+        result = asyncio.run(ask())
+    except Exception as e:   # the SDK's own errors: no Claude Code program, the process died, unreadable output
+        raise DescribeError(str(e) or type(e).__name__) from e
+    if result is None:
+        raise DescribeError("Claude gave no answer")
+    if result.is_error:
+        raise DescribeError(str(result.result or result.subtype))
+    got = result.structured_output
+    if got is None and result.result:
+        try:
+            got = json.loads(result.result)
+        except ValueError:
+            got = None
+    if not isinstance(got, dict) or not isinstance(got.get("cues"), list):
+        raise DescribeError("Claude did not return a cue list")
+    return got["cues"], result.usage or {}
+
+
 def _system(screenplay: str | None, shot_list: str | None) -> list[dict]:
     text = SYSTEM
     if screenplay:
@@ -119,17 +162,19 @@ def _content(batch: list[dict], carried: str | None) -> list[dict]:
 
 
 def describe(shots: list[dict], screenplay: str | None = None, shot_list: str | None = None,
-             model: str = DEFAULT_MODEL, progress=None, done: dict | None = None, save=None
-             ) -> tuple[list[dict], dict]:
+             model: str = DEFAULT_MODEL, progress=None, done: dict | None = None, save=None,
+             via: str = "api") -> tuple[list[dict], dict]:
     """Returns (cues, token usage). Raises DescribeError with a message meant for the terminal.
+    `via` is "api" (the Anthropic API) or "subscription" (the Claude Code sign-in, through the Agent SDK).
     `done` maps a request's first shot number to the cues already received for it in an earlier,
     interrupted run; `save(done)` is called after every request so the next run can skip it."""
-    import anthropic
+    if via == "api":
+        import anthropic
 
-    try:
-        client = anthropic.Anthropic()
-    except anthropic.AnthropicError as e:
-        raise DescribeError(f"no Anthropic credentials found ({e})") from e
+        try:
+            client = anthropic.Anthropic()
+        except anthropic.AnthropicError as e:
+            raise DescribeError(f"no Anthropic credentials found ({e})") from e
     system = _system(screenplay, shot_list)
     groups = batches(shots)
     cues: list[dict] = []
@@ -146,38 +191,43 @@ def describe(shots: list[dict], screenplay: str | None = None, shot_list: str | 
             cues.extend(got)
             carried = _carry(got, hi)
             continue
-        try:
-            # If the model declines a request, the API re-runs it on a fallback model inside the same call.
-            response = client.beta.messages.create(
-                model=model, max_tokens=16000, system=system,
-                betas=["server-side-fallback-2026-07-01"], fallbacks="default",
-                output_config={"format": {"type": "json_schema", "schema": SCHEMA}},
-                messages=[{"role": "user", "content": _content(batch, carried)}])
-        except TypeError as e:   # the SDK raises this when it finds no key or sign-in to use
-            if "authentication" not in str(e).lower():
-                raise
-            raise DescribeError("no Anthropic credentials found") from e
-        except anthropic.AuthenticationError as e:
-            raise DescribeError("the Anthropic API rejected the credentials") from e
-        except anthropic.RateLimitError as e:
-            raise DescribeError("rate limited by the Anthropic API; run the same command again later, "
-                                "it resumes where it stopped") from e
-        except anthropic.APIStatusError as e:
-            raise DescribeError(f"the Anthropic API returned an error ({e.status_code}): {e.message}") from e
-        except anthropic.APIConnectionError as e:
-            raise DescribeError("could not reach the Anthropic API") from e
-        except anthropic.AnthropicError as e:   # includes "no credentials" raised when the request is built
-            raise DescribeError(str(e)) from e
-        for key in usage:
-            usage[key] += getattr(response.usage, key, 0) or 0
-        if response.stop_reason == "refusal":
-            raise DescribeError(f"the model declined to describe shots {first}-{last}")
-        if response.stop_reason == "max_tokens":
-            raise DescribeError(f"the reply for shots {first}-{last} was cut off; try fewer frames per shot")
-        text = next((b.text for b in response.content if b.type == "text"), None)
-        if text is None:
-            raise DescribeError(f"empty reply for shots {first}-{last}")
-        got = json.loads(text)["cues"]
+        if via != "api":
+            got, used = _on_subscription(system[0]["text"], _content(batch, carried), model)
+            for key in usage:
+                usage[key] += used.get(key, 0) or 0
+        else:
+            try:
+                # If the model declines a request, the API re-runs it on a fallback model inside the same call.
+                response = client.beta.messages.create(
+                    model=model, max_tokens=16000, system=system,
+                    betas=["server-side-fallback-2026-07-01"], fallbacks="default",
+                    output_config={"format": {"type": "json_schema", "schema": SCHEMA}},
+                    messages=[{"role": "user", "content": _content(batch, carried)}])
+            except TypeError as e:   # the SDK raises this when it finds no key or sign-in to use
+                if "authentication" not in str(e).lower():
+                    raise
+                raise DescribeError("no Anthropic credentials found") from e
+            except anthropic.AuthenticationError as e:
+                raise DescribeError("the Anthropic API rejected the credentials") from e
+            except anthropic.RateLimitError as e:
+                raise DescribeError("rate limited by the Anthropic API; run the same command again later, "
+                                    "it resumes where it stopped") from e
+            except anthropic.APIStatusError as e:
+                raise DescribeError(f"the Anthropic API returned an error ({e.status_code}): {e.message}") from e
+            except anthropic.APIConnectionError as e:
+                raise DescribeError("could not reach the Anthropic API") from e
+            except anthropic.AnthropicError as e:   # includes "no credentials" raised when the request is built
+                raise DescribeError(str(e)) from e
+            for key in usage:
+                usage[key] += getattr(response.usage, key, 0) or 0
+            if response.stop_reason == "refusal":
+                raise DescribeError(f"the model declined to describe shots {first}-{last}")
+            if response.stop_reason == "max_tokens":
+                raise DescribeError(f"the reply for shots {first}-{last} was cut off; try fewer frames per shot")
+            text = next((b.text for b in response.content if b.type == "text"), None)
+            if text is None:
+                raise DescribeError(f"empty reply for shots {first}-{last}")
+            got = json.loads(text)["cues"]
         for c in got:
             c["start"] = round(min(max(float(c["start"]), lo), hi), 3)
             c["end"] = round(min(max(float(c["end"]), c["start"]), hi), 3)
