@@ -22,7 +22,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import config
+from . import config, features, search
 
 MODEL = os.environ.get("SFX_ASSISTANT_MODEL", "claude-haiku-5-5")
 MAX_SHOWN = 200
@@ -38,7 +38,14 @@ every word must match, so keep it to one to three words and try synonyms in sepa
 plain description of how the sound itself sounds ("heavy wooden door slamming in a large hall"); it is matched \
 against the audio by a sound-matching model, so describe the sound, not the scene or the story. Using both in one \
 call usually works best. Run several different searches before you answer when the first is thin or off target.
-- similar_sounds finds sounds that sound like one you already have.
+- similar_sounds finds sounds that sound like one you already have. sounds_like_file does the same from any \
+audio file on the user's Mac that is not in the library (a temp sound, a bounce, a reference): ask for its path or \
+call choose_file with kind "audio".
+- Each sound has measured properties: level in dB, pitch when it has one clear pitch, dark or bright, sharp or slow \
+attack. search_sounds can order by them (sort_by: loudest, quietest, brightest, darkest, highest, lowest, sharpest, \
+softest, longest, shortest) and filter on pitch (pitched, min_pitch_hz, max_pitch_hz). Use these for requests like \
+"the punchiest", "a low drone around 60 Hz", "something in A". An octave lower is half the Hz. Sorting replaces \
+ranking by relevance, so keep the query specific when you sort.
 - When you have picks, call show_sounds with their ids, best first. That puts them in the app's main list, where the \
 user can audition them and drag them into Logic. Do this whenever you recommend sounds; the user cannot act on ids alone.
 - Only add sounds to a collection when the user asks you to.
@@ -50,7 +57,8 @@ Spotting a video:
 - When the user wants sounds for a video (a cut, a scene, a clip), use spot_video. It finds the shots, has Claude \
 look at still frames to list what needs sound (ambiences, effects, foley), searches the library for each cue, and \
 writes a cue sheet, markers and a REAPER project. It takes from under a minute to several minutes.
-- If they have not given the file's full path, call choose_video first: it opens a file picker on their Mac.
+- If they have not given the file's full path, call choose_file with kind "video" first: it opens a file picker \
+on their Mac.
 - Before the first run on a video, tell the user in one sentence that still frames of it are sent to Anthropic to \
 be described, the same way this chat is. Do not ask for confirmation again if they already told you to go ahead.
 - Afterwards, say how many cues were found, name the collection the candidates are in and the output folder, and \
@@ -60,9 +68,12 @@ each, and put the picks in the list or a collection.
 
 How to answer:
 - Refer to a sound by its id written as #123 followed by its name; the app turns #123 into a link that plays it.
+- Answer once. Never repeat or restate an answer you have already written in the same reply.
 - Be brief: a sentence or two, then at most a handful of picks with a few words each on why. No tables or headings.
-- You only know what the tools return (names, descriptions, lengths, libraries). You cannot hear the audio, so say \
-"described as" instead of claiming how something sounds, and never invent a sound or an id.
+- You only know what the tools return (names, descriptions, lengths, libraries, measured properties). You cannot \
+hear the audio, so say "described as" instead of claiming how something sounds, and never invent a sound or an id. \
+The measured properties are facts you may state. A description marked "suggested" was written by a model from the \
+file name or from sound-alikes, not by the library's maker: treat it as a guess.
 - If nothing fits, say so and say what you searched for.
 - A note in square brackets at the start of a message tells you what the user has selected in the app; "this one" \
 or "these" refers to it."""
@@ -82,8 +93,11 @@ def _line(r: dict, full: bool = False) -> str:
     desc = (r["description"] or r["keywords"] or "").strip()
     if not full and len(desc) > 160:
         desc = desc[:157] + "..."
+    if desc and ("description" if r["description"] else "keywords") in (r.get("suggested") or ""):
+        desc = f"(suggested) {desc}"
     parts = [f"#{r['id']}", r["name"], _length(r["duration"]), ch,
-             " / ".join(x for x in (r["category"], r["subcategory"]) if x), r["library"] or "", desc]
+             " / ".join(x for x in (r["category"], r["subcategory"]) if x), r["library"] or "", desc,
+             features.describe(r)]
     if r.get("match_start"):
         parts.append(f"match starts at {_length(r['match_start'])}")
     if r["commercial_use"] != 1:
@@ -111,8 +125,11 @@ def _named(c, table: str, name: str, what: str) -> int:
 def _search(a: dict) -> str:
     from . import api
     query, meaning = (a.get("query") or "").strip(), (a.get("meaning") or "").strip()
-    if not query and not meaning:
+    narrowed = any(a.get(k) for k in ("category", "library", "collection", "sort_by", "min_pitch_hz", "max_pitch_hz"))
+    if not query and not meaning and not narrowed:
         raise ValueError("Give a query, a meaning, or both.")
+    if a.get("sort_by") and a["sort_by"] not in search.SORTS:
+        raise ValueError(f"sort_by must be one of: {', '.join(search.SORTS)}")
     with api.conn() as c:
         source = _named(c, "sources", a["library"], "library") if a.get("library") else None
         collection = _named(c, "collections", a["collection"], "collection") if a.get("collection") else None
@@ -122,8 +139,9 @@ def _search(a: dict) -> str:
                      min_duration=a.get("min_seconds"), max_duration=a.get("max_seconds"), channels=channels,
                      sample_rate=None, collection_id=collection, include_duplicates=False,
                      limit=max(1, min(int(a.get("limit") or 15), 40)), offset=max(0, int(a.get("offset") or 0)),
-                     meaning=meaning or None)
-    if res["mode"] == "browse":  # no keywords, and matching by meaning is not available
+                     meaning=meaning or None, sort=a.get("sort_by") or None, pitched=a.get("pitched"),
+                     min_pitch=a.get("min_pitch_hz"), max_pitch=a.get("max_pitch_hz"))
+    if res["mode"] == "browse" and not narrowed:  # no keywords, and matching by meaning is not available
         raise ValueError("Matching by meaning is not available right now (no sounds are embedded yet, or the "
                          "model is still loading). Search with `query` keywords instead.")
     if not res["results"]:
@@ -218,19 +236,47 @@ class _Stopped(Exception):
     pass
 
 
-def _choose_video(_a: dict) -> str:
-    """Open the Mac's file picker and return the chosen path. Blocks until the user picks or cancels."""
+def pick_file(kind: str) -> str | None:
+    """Open the Mac's file picker for a video or an audio file. Blocks until the user picks; None if they cancel."""
+    prompt, types = {"video": ("Choose the video to spot", '{"public.movie"}'),
+                     "audio": ("Choose a sound to match", '{"public.audio", "public.movie"}')}[
+        kind if kind in ("video", "audio") else "audio"]
     script = ('tell application "System Events"\nactivate\n'
-              'set f to choose file with prompt "Choose the video to spot" of type {"public.movie"}\n'
+              f'set f to choose file with prompt "{prompt}" of type {types}\n'
               'end tell\nreturn POSIX path of f')
     try:
         r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=600)
     except subprocess.TimeoutExpired:
         raise ValueError("Nobody chose a file within ten minutes.")
     if r.returncode != 0:
-        raise ValueError("The user closed the file picker without choosing a video." if "-128" in r.stderr
-                         else f"The file picker could not be opened: {r.stderr.strip()[:200]}")
-    return f"The user chose: {r.stdout.strip()}"
+        if "-128" in r.stderr:
+            return None
+        raise ValueError(f"The file picker could not be opened: {r.stderr.strip()[:200]}")
+    return r.stdout.strip()
+
+
+def _choose_file(a: dict) -> str:
+    path = pick_file(a.get("kind") or "audio")
+    if path is None:
+        raise ValueError("The user closed the file picker without choosing a file.")
+    return f"The user chose: {path}"
+
+
+def _like_file(a: dict) -> str:
+    from . import api
+    try:
+        res = api.similar_file(api.FileQuery(path=a.get("path") or "", limit=max(1, min(int(a.get("limit") or 15), 40))))
+    except HTTPException as e:
+        raise ValueError(str(e.detail)) from e
+    own = ""
+    try:   # what the file itself measures as, so "the same but lower" has something to go on
+        from . import audio, clap
+        windows = clap.load_windows(audio.readable(os.path.realpath(os.path.expanduser(a["path"]))))
+        own = features.describe(features.measure([w for _, w in windows]) or {})
+    except Exception:
+        pass
+    found = "\n".join(_line(r) for r in res["results"]) or "Nothing in the library sounds close to that file."
+    return (f"The file itself measures: {own}\n" if own else "") + found
 
 
 def _spot(a: dict, say, stop: threading.Event) -> str:
@@ -337,6 +383,10 @@ def _tools(emit):
                  "min_seconds": _NUM, "max_seconds": _NUM,
                  "channels": {"type": "string", "enum": ["mono", "stereo", "multichannel"]},
                  "cleared_only": {"type": "boolean", "description": "Only libraries cleared for commercial use."},
+                 "sort_by": {"type": "string", "enum": list(search.SORTS),
+                             "description": "Order by a measured property instead of relevance."},
+                 "pitched": {"type": "boolean", "description": "true: only sounds with one clear pitch; false: only unpitched."},
+                 "min_pitch_hz": _NUM, "max_pitch_hz": _NUM,
                  "limit": {"type": "integer", "description": "How many to return (default 15, at most 40)."},
                  "offset": {"type": "integer", "description": "Skip this many, to see further results."}}})(wrap(_search)),
         tool("similar_sounds", "Find sounds that sound like a given sound (compares the audio).",
@@ -353,8 +403,14 @@ def _tools(emit):
                  "days": {**_NUM, "description": "How far back to look (default 30)."},
                  "picks_only": {"type": "boolean", "description": "Only sounds you put in the list in some chat."},
                  "limit": {"type": "integer"}}})(wrap(_my_activity)),
-        tool("choose_video", "Open a file picker on the user's Mac so they can choose a video; returns its path.",
-             {"type": "object", "properties": {}})(wrap(_choose_video)),
+        tool("choose_file", "Open a file picker on the user's Mac so they can choose a file; returns its path.",
+             {"type": "object", "properties": {"kind": {"type": "string", "enum": ["video", "audio"],
+              "description": "video: a video to spot. audio: a sound to find matches for."}},
+              "required": ["kind"]})(wrap(_choose_file)),
+        tool("sounds_like_file", "Find library sounds that sound like an audio file from anywhere on the user's Mac "
+             "(a temp sound, a bounce, a reference clip; a video's sound track works too). Compares the audio.",
+             {"type": "object", "properties": {"path": {**_STR, "description": "Full path of the file."},
+                                               "limit": {"type": "integer"}}, "required": ["path"]})(wrap(_like_file)),
         tool("spot_video", "Spot a video: list what needs sound from its picture and find library candidates for "
              "each cue. Writes a cue sheet, markers and a REAPER project, and puts the candidates in a collection.",
              {"type": "object", "properties": {
@@ -385,7 +441,8 @@ def _activity(name: str, a: dict) -> str:
         return "Searching: " + " · ".join(str(a[k]) for k in ("query", "meaning") if a.get(k))
     return {"similar_sounds": f"Finding sounds like #{a.get('sound_id')}", "sound_details": "Reading details",
             "library_overview": "Looking over the libraries", "my_activity": "Checking what you used",
-            "choose_video": "Waiting for you to choose a video", "spot_video": "Spotting the video", "show_sounds": "Putting picks in the list",
+            "choose_file": "Waiting for you to choose a file",
+            "sounds_like_file": "Listening to the file and finding sounds like it", "spot_video": "Spotting the video", "show_sounds": "Putting picks in the list",
             "add_to_collection": f"Adding to {a.get('collection')}"}.get(what, what)
 
 

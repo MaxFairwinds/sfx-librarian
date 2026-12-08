@@ -88,7 +88,16 @@ def batches(shots: list[dict], max_images: int = 24, max_shots: int = 10) -> lis
 
 
 def _on_subscription(system: str, content: list[dict], model: str) -> tuple[list[dict], dict]:
-    """One request through the Agent SDK, signed in the way the in-app assistant is. Returns (cues, usage)."""
+    """One describe request on the subscription. Returns (cues, usage)."""
+    got, usage = ask_subscription(system, content, model, SCHEMA)
+    if not isinstance(got.get("cues"), list):
+        raise DescribeError("Claude did not return a cue list")
+    return got["cues"], usage
+
+
+def ask_subscription(system: str, content: list[dict] | str, model: str, schema: dict) -> tuple[dict, dict]:
+    """One request through the Agent SDK, signed in the way the in-app assistant is, answered as JSON that
+    follows `schema`. Returns (answer, usage). Raises DescribeError."""
     import asyncio
 
     from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, query
@@ -102,7 +111,7 @@ def _on_subscription(system: str, content: list[dict], model: str) -> tuple[list
         config.HOME.mkdir(parents=True, exist_ok=True)
         options = ClaudeAgentOptions(
             model=model, system_prompt=system, cwd=str(config.HOME), tools=[], permission_mode="dontAsk",
-            setting_sources=[], strict_mcp_config=True, output_format={"type": "json_schema", "schema": SCHEMA},
+            setting_sources=[], strict_mcp_config=True, output_format={"type": "json_schema", "schema": schema},
             extra_args={"no-session-persistence": None})
         result = None
         async for msg in query(prompt=prompt(), options=options):
@@ -124,9 +133,9 @@ def _on_subscription(system: str, content: list[dict], model: str) -> tuple[list
             got = json.loads(result.result)
         except ValueError:
             got = None
-    if not isinstance(got, dict) or not isinstance(got.get("cues"), list):
-        raise DescribeError("Claude did not return a cue list")
-    return got["cues"], result.usage or {}
+    if not isinstance(got, dict):
+        raise DescribeError("Claude did not return the answer in the form asked for")
+    return got, result.usage or {}
 
 
 def _system(screenplay: str | None, shot_list: str | None) -> list[dict]:

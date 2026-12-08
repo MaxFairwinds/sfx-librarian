@@ -35,9 +35,24 @@
           <option value="2">Stereo</option>
           <option value="3">Multichannel</option>
         </select>
+        <select id="f-sort" title="Order of the list. The measured ones need the library to have been analysed (sfx analyze).">
+          <option value="">Best match</option>
+          <option value="loudest">Loudest first</option>
+          <option value="quietest">Quietest first</option>
+          <option value="brightest">Brightest first</option>
+          <option value="darkest">Darkest first</option>
+          <option value="lowest">Lowest pitch first</option>
+          <option value="highest">Highest pitch first</option>
+          <option value="sharpest">Sharpest attack first</option>
+          <option value="softest">Slowest attack first</option>
+          <option value="shortest">Shortest first</option>
+          <option value="longest">Longest first</option>
+        </select>
         <label class="check" title="Only libraries marked as cleared for commercial use"><input id="f-commercial" type="checkbox" /> Cleared only</label>
         <span class="spacer"></span>
-        <span id="scan-status"></span>
+        <span id="scan-status" title="Background work on the library. Sorting by level, pitch and so on covers the sounds measured so far."></span>
+        <button id="btn-suggest" title="Review suggested categories and descriptions for files that came without them" hidden></button>
+        <button id="btn-match" title="Choose any audio file on this Mac and list the library sounds that sound like it">Match a file…</button>
         <button id="btn-libraries">Libraries</button>
         <button id="btn-chat" title="Ask Claude to find sounds (A)">Assistant</button>
       </div>
@@ -127,6 +142,27 @@
         <select id="audit-project"></select>
         <button id="audit-export">Export CSV</button>
       </div>
+    </dialog>
+    <dialog id="suggest">
+      <div class="dlg-head"><h2>Suggested details</h2><button id="sg-close" class="ghost">Close</button></div>
+      <p class="hint">For files that came without a category or description. <b>From names:</b> Claude read the file and folder names and wrote them out. <b>From sound:</b> the name says nothing (“Track 33”), so this is a guess from the library sounds it resembles; the score says how well the wording fits the audio. Applying fills only empty fields, shows them in italics as suggested, and never writes into the audio files. Editing a sound's details confirms them.</p>
+      <p id="sg-summary"></p>
+      <div class="lib-add">
+        <button id="sg-apply-name"></button>
+        <button id="sg-apply-likely"></button>
+        <button id="sg-apply-sound"></button>
+        <span class="spacer"></span>
+        <button id="sg-undo" class="ghost"></button>
+      </div>
+      <div class="lib-add">
+        <select id="sg-show">
+          <option value="name:new">Show: waiting, from names</option>
+          <option value="sound:new">Show: waiting, from sound (least sure first)</option>
+          <option value=":applied">Show: applied</option>
+        </select>
+        <span class="hint" style="margin:0;align-self:center">Click a name to hear it.</span>
+      </div>
+      <div id="sg-table"></div>
     </dialog>
     <dialog id="edit">
       <div class="dlg-head"><h2 id="edit-title">Edit details</h2><button id="edit-cancel" class="ghost">Cancel</button></div>

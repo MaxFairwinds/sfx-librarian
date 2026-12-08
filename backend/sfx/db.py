@@ -57,7 +57,22 @@ CREATE TABLE IF NOT EXISTS metadata (
 CREATE INDEX IF NOT EXISTS metadata_category ON metadata(category);
 CREATE TABLE IF NOT EXISTS features (
     file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
-    loudness REAL, peak REAL, brightness REAL, onset_count INTEGER
+    loudness REAL,                   -- level of the audible part, dB below full scale
+    peak REAL,                       -- highest sample, dB below full scale
+    brightness REAL,                 -- spectral centroid, Hz
+    onset_count INTEGER,             -- not used
+    noisiness REAL,                  -- spectral flatness, 0 (a few frequencies) to 1 (noise)
+    pitch REAL,                      -- Hz, when the sound has one steady pitch
+    tonal REAL,                      -- how periodic the sound is, 0 to 1
+    attack REAL                      -- ms from 10% to 90% of the first peak
+);
+CREATE TABLE IF NOT EXISTS suggestions (
+    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    category TEXT, subcategory TEXT, description TEXT, keywords TEXT,
+    basis TEXT NOT NULL,             -- 'name' (read from the file and folder names) or 'sound' (from sound-alikes)
+    score REAL,                      -- how well the description matches the audio (CLAP), about 0.35 for a true one
+    state TEXT NOT NULL DEFAULT 'new',   -- new, applied, rejected
+    applied TEXT                     -- which fields were filled in when it was applied, comma-separated
 );
 CREATE TABLE IF NOT EXISTS embeddings (
     file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -116,10 +131,28 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+def write(conn: sqlite3.Connection, work, tries: int = 40) -> None:
+    """Run `work()` (a few statements) and commit, waiting out another program that is writing to the index.
+    The embed, analyze and suggest jobs and the app can all be writing at once."""
+    for attempt in range(tries):
+        try:
+            work()
+            conn.commit()
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e) or attempt == tries - 1:
+                raise
+            conn.rollback()
+
+
 def init() -> None:
     conn = connect()
     try:
         conn.executescript(SCHEMA)
+        have = {r[1] for r in conn.execute("PRAGMA table_info(features)")}
+        for col in ("noisiness", "pitch", "tonal", "attack"):   # columns added after the table first shipped
+            if col not in have:
+                conn.execute(f"ALTER TABLE features ADD COLUMN {col} REAL")
         # Owner's standing decision (Dec 2026): every library counts as cleared for commercial use,
         # including ones added later or indexed on another Mac. An explicit "No" set in the app is kept.
         conn.execute("UPDATE sources SET commercial_use = 1 WHERE commercial_use IS NULL")
