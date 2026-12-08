@@ -252,7 +252,11 @@ def run(path: str, out: str | None = None, screenplay: str | None = None, shot_l
         cues_file: str | None = None, candidates: int = 5, cleared_only: bool = False,
         start_tc: str | None = None, per_shot: int = 3, model: str = describe.DEFAULT_MODEL,
         collection: str | None = None, copy_files: bool = True, redo: bool = False, shots_only: bool = False,
-        port: int = config.PORT, log=print) -> int:
+        port: int = config.PORT, log=print, describe_with: str = "auto") -> int:
+    """`describe_with`: "api" (Anthropic API), "subscription" (the Claude Code sign-in the in-app assistant uses),
+    or "auto": the API when ANTHROPIC_API_KEY is set, otherwise the subscription."""
+    via = describe_with if describe_with != "auto" else "api" if os.environ.get("ANTHROPIC_API_KEY") else "subscription"
+    where = "the Anthropic API" if via == "api" else "Claude on your Claude subscription"
     path = os.path.realpath(os.path.expanduser(path))
     if not os.path.isfile(path):
         log(f"no such video: {path}")
@@ -283,10 +287,10 @@ def run(path: str, out: str | None = None, screenplay: str | None = None, shot_l
         n_req = len(describe.batches(shots))
         log(f"{len(shots)} shots, {n_frames} frames in {out_dir / 'frames'}")
         if shots_only:
-            log(f"stopped before describing (it would send {n_frames} frames to the Anthropic API in {n_req} requests)")
+            log(f"stopped before describing (it would send {n_frames} frames to {where} in {n_req} requests)")
             return 0
         texts = [Path(os.path.expanduser(p)).read_text(errors="replace") if p else None for p in (screenplay, shot_list)]
-        log(f"describing: sending {n_frames} frames{' and the script' if any(texts) else ''} to the Anthropic API "
+        log(f"describing: sending {n_frames} frames{' and the script' if any(texts) else ''} to {where} "
             f"({model}) in {n_req} requests…")
         partial = out_dir / "cues.partial.json"
         done = json.loads(partial.read_text()) if partial.exists() else {}
@@ -294,18 +298,18 @@ def run(path: str, out: str | None = None, screenplay: str | None = None, shot_l
             found, usage = describe.describe(
                 shots, texts[0], texts[1], model, done=done,
                 progress=lambda n, total: log(f"  request {n}/{total}"),
-                save=lambda d: partial.write_text(json.dumps(d)))
+                save=lambda d: partial.write_text(json.dumps(d)), via=via)
         except describe.DescribeError as e:
             log(f"\nCould not describe the video: {e}.")
-            log("To sign in: `ant auth login`, or set ANTHROPIC_API_KEY, then run the same command again.\n"
+            log(("To sign in: `ant auth login`, or set ANTHROPIC_API_KEY" if via == "api" else
+                 "If Claude is not signed in on this Mac: `uv run sfx assistant-login`") + ", then run this again.\n"
                 f"The shot breakdown is saved in {out_dir}. To skip this step, write the cues yourself\n"
                 "and pass them with --cues FILE (see the README for the format).")
             return 2
         cues = normalise_cues(found)
         saved.write_text(json.dumps({"video": path, "cues": cues}, indent=1))
         partial.unlink(missing_ok=True)
-        log(f"{len(cues)} cues saved to {saved} (tokens: {usage['input_tokens'] + usage['cache_read_input_tokens'] + usage['cache_creation_input_tokens']} in, "
-            f"{usage['output_tokens']} out)")
+        log(f"{len(cues)} cues saved to {saved}")
 
     # 2. Sync hints from the video's own audio.
     onsets = video.onsets(video.read_audio(path)) if info.has_audio else []

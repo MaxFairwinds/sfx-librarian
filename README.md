@@ -82,9 +82,11 @@ Vectors are stored in `index.db`. Run the embed on the fastest Mac (Apple silico
 
 ## Assistant
 
-The Assistant button (or `A`) opens a chat with Claude on the right. Describe the sound you need; Claude searches the libraries with the same keyword and meaning search as the search box, puts its picks in the main list (click the chip above the list to go back to normal search), and answers with `#123` links that play a sound. It sees what is selected in the list, so "more like this one" works, and it can add sounds to a collection when asked. It has no access to files, the shell or the web: only search, the list and collections.
+The Assistant button (or `A`) opens a chat with Claude on the right. Describe the sound you need; Claude searches the libraries with the same keyword and meaning search as the search box, puts its picks in the main list (click the chip above the list to go back to normal search), and answers with `#123` links that play a sound. It sees what is selected in the list, so "more like this one" works, and it can add sounds to a collection when asked. It has no access to files, the shell or the web: only search, the list, collections, and spotting a video you point it to.
 
 Every chat is saved (in `data/chats.db`, apart from the index). History in the panel lists past chats; open one to read it, bring its picks back into the list, or carry on where it left off. New chat starts a fresh one, and the app reopens on the chat you were last in. The search box above the list finds chats by anything said in them (every word must occur) and opens the chat at the first message that has it; the pencil renames a chat.
+
+Ask it to spot a video ("spot my cut", or paste the file's path) and it runs the spotting described below from the chat: it opens a file picker if you gave no path, shows progress while it works, puts every candidate in a collection named `Spot: <video name>`, and lists the cues with their top candidates. Here the picture is described on your Claude subscription, so no API key is needed; still frames of the video are sent to Anthropic for that. Stop aborts it at the next step, and asking again picks up where it stopped.
 
 The app notes which sounds you listen to for a couple of seconds and which you drag into another program (also in `chats.db`), and Claude can look that up, so "more like the ones I used last week" works and it can tell which of its picks you went with.
 
@@ -121,7 +123,7 @@ uv run sfx spot "/path/to/cut.mov" --screenplay script.txt --shot-list shots.txt
 What it does, in order:
 
 1. **Shot breakdown:** finds the cuts and saves three frames per shot (more for long shots).
-2. **Describe:** sends the frames, and the screenplay and shot list if given, to Claude, which lists what needs sound per shot: ambience, hard effects and foley, each with in and out times, a few keywords and a one-sentence description. This is the only step that sends anything off this Mac. It needs an Anthropic account: `ant auth login`, or set `ANTHROPIC_API_KEY`. `--shots-only` stops before it and reports how many frames it would send.
+2. **Describe:** sends the frames, and the screenplay and shot list if given, to Claude, which lists what needs sound per shot: ambience, hard effects and foley, each with in and out times, a few keywords and a one-sentence description. This is the only step that sends anything off this Mac. It reaches Claude through the Claude sign-in the in-app assistant uses (your subscription; `uv run sfx assistant-login` if it is not signed in), or through the Anthropic API when `ANTHROPIC_API_KEY` is set; `--describe-with api` or `subscription` forces one. `--shots-only` stops before it and reports how many frames it would send.
 3. **Sync hints:** finds abrupt sounds in the video's own audio track and lists the ones that fall inside each effect or foley cue, as likely moments for footsteps and impacts.
 4. **Search:** each cue is searched through the local API, keywords by words and the description by meaning, the same search the app runs. Ambiences prefer recordings long enough to cover the cue.
 5. **Output**, in `data/spotting/<video name>/` (or `--out`):
