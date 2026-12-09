@@ -210,6 +210,30 @@ def cmd_spot(a):
                       describe_with=a.describe_with))
 
 
+def cmd_soundcraft(a):
+    import json
+    from pathlib import Path
+
+    from . import soundcraft
+
+    out = Path(os.path.expanduser(a.folder))
+    sheet = json.loads((out / "cue_sheet.json").read_text())
+    try:
+        if a.port:
+            problems = soundcraft.send(sheet, a.port, log=print)
+            print(f"Built in the SoundCraft on port {a.port}.")
+        else:
+            made = soundcraft.write(sheet, out, log=print)
+            if made is None:
+                sys.exit("soundcraft-cli was not found: put it on PATH or set SFX_SOUNDCRAFT_CLI to its path.")
+            problems = []
+            print(f"Saved {made}")
+    except soundcraft.SoundCraftError as e:
+        sys.exit(str(e))
+    for p in problems:
+        print(f"  skipped: {p}")
+
+
 def cmd_assistant_login(a):
     """Sign the in-app assistant in to a Claude account, using Claude Code's own sign-in."""
     from . import assistant
@@ -294,6 +318,11 @@ def main():
     s.add_argument("--shots-only", action="store_true", help="stop after the shot breakdown; sends nothing anywhere")
     s.add_argument("--redo", action="store_true", help="ignore the shots and cues saved by an earlier run")
     s.set_defaults(fn=cmd_spot)
+    s = sub.add_parser("soundcraft", help="build a spotting folder's cue sheet as a SoundCraft session")
+    s.add_argument("folder", help="a spotting output folder (the one holding cue_sheet.json)")
+    s.add_argument("--port", type=int, help="build it in a running SoundCraft started with --control PORT, "
+                                            "instead of saving soundcraft/spotting.scraft")
+    s.set_defaults(fn=cmd_soundcraft)
     s = sub.add_parser("assistant-login", help="sign the in-app assistant in to your Claude account (once per Mac)")
     s.set_defaults(fn=cmd_assistant_login)
     s = sub.add_parser("serve", help="run the local API (and the UI, once built)")

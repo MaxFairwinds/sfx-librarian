@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import config, describe, reaper, video
+from . import config, describe, reaper, soundcraft, video
 
 LICENSE = {1: "cleared", 0: "no commercial use", None: "not confirmed"}
 MATCHED = {"hybrid": "words and sound", "all": "all words", "any": "some words", "similar": "sound"}
@@ -224,7 +224,8 @@ COLUMNS = ["cue", "timecode_in", "timecode_out", "seconds_in", "length", "shot",
            "starts_at", "matched_by", "candidate_file", "original_path", "file_id"]
 
 
-def write_outputs(out: Path, sheet: dict) -> None:
+def write_outputs(out: Path, sheet: dict, log=lambda s: None) -> Path | None:
+    """Writes every output file. Returns the SoundCraft session when one was made (soundcraft-cli installed)."""
     (out / "cue_sheet.json").write_text(json.dumps(sheet, indent=1))
     with open(out / "cue_sheet.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, COLUMNS)
@@ -246,6 +247,11 @@ def write_outputs(out: Path, sheet: dict) -> None:
     (out / "markers.mid").write_bytes(video.marker_midi(markers, sheet["duration"]))
     (out / "spotting.rpp").write_text(reaper.project(sheet, out), encoding="utf-8")
     (out / "markers.txt").write_text("".join(f"{c['timecode_in']}\t{c['id']:03d} {c['title']}\n" for c in sheet["cues"]))
+    try:   # the other outputs are written by now, and none of them depends on SoundCraft
+        return soundcraft.write(sheet, out, log=log)
+    except (soundcraft.SoundCraftError, OSError) as e:
+        log(f"The SoundCraft session was not written: {e}")
+        return None
 
 
 def run(path: str, out: str | None = None, screenplay: str | None = None, shot_list: str | None = None,
@@ -351,12 +357,16 @@ def run(path: str, out: str | None = None, screenplay: str | None = None, shot_l
     finally:
         api.stop()
 
-    write_outputs(out_dir, {"video": path, "fps": info.fps, "duration": info.duration, "start_timecode": tc0,
-                            "cleared_only": cleared_only, "search_by_meaning": semantic, "cues": cues})
+    session = write_outputs(out_dir, {"video": path, "fps": info.fps, "duration": info.duration, "start_timecode": tc0,
+                                      "cleared_only": cleared_only, "search_by_meaning": semantic, "cues": cues}, log)
     log(f"\n{len(cues)} cues, {empty} without candidates. Written to {out_dir}:")
     log("  cue_sheet.csv, cue_sheet.json   the cues with their candidates")
     log("  markers.mid, markers.txt        one marker per cue")
     log("  spotting.rpp                    REAPER project: video, markers, and each cue's candidates as takes")
+    if session:
+        log(f"  {session.relative_to(out_dir)}    SoundCraft session: the same layout, alternates on playlists")
+    elif not soundcraft.find_cli():
+        log("  (no SoundCraft session: soundcraft-cli is not installed; set SFX_SOUNDCRAFT_CLI to its path)")
     if copy_files:
         log("  candidates/                     the candidate sounds, named by timecode")
     if collection:
