@@ -46,19 +46,26 @@ def _take_length(cand: dict) -> float:
     return float(cand.get("duration") or 0.0)
 
 
-def _item(cue: dict, base: Path) -> tuple[float, list[str]] | None:
-    takes = [(k, k.get("candidate_file") or k.get("path")) for k in cue["candidates"]]
-    takes = [(k, p) for k, p in takes if p and os.path.splitext(p)[1].lower() in SOURCE]
-    if not takes:
-        return None
+def item_length(cue: dict, first: float) -> tuple[float, float]:
+    """How long a cue's item is on the timeline, and its fade length, given its top candidate's length.
+
+    An ambience covers the cue; an effect shows the sound itself, up to EFFECT_ROOM or the cue's length.
+    """
     wanted = cue["end"] - cue["start"]
-    first = _take_length(takes[0][0])
     if cue["kind"] == "ambience":
         length = wanted if wanted >= 1 else first
     else:
         length = min(first, max(wanted, EFFECT_ROOM)) if first > 0 else max(wanted, 1.0)
     length = max(length, 0.1)
-    fade = min(0.5, length / 4) if cue["kind"] == "ambience" else 0.01
+    return length, (min(0.5, length / 4) if cue["kind"] == "ambience" else 0.01)
+
+
+def _item(cue: dict, base: Path) -> tuple[float, list[str]] | None:
+    takes = [(k, k.get("candidate_file") or k.get("path")) for k in cue["candidates"]]
+    takes = [(k, p) for k, p in takes if p and os.path.splitext(p)[1].lower() in SOURCE]
+    if not takes:
+        return None
+    length, fade = item_length(cue, _take_length(takes[0][0]))
     out = ["<ITEM", f"POSITION {_num(cue['start'])}", f"LENGTH {_num(length)}",
            f"LOOP {1 if cue['kind'] == 'ambience' else 0}",   # a short ambience repeats to cover the cue
            f"FADEIN 1 {_num(fade)} 0 1 0 0 0", f"FADEOUT 1 {_num(fade)} 0 1 0 0 0"]
