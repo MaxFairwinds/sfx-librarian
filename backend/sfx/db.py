@@ -8,10 +8,6 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
-    vendor TEXT,
-    license_type TEXT,
-    commercial_use INTEGER,          -- 1 yes (the default), 0 no
-    access_ends TEXT,
     notes TEXT
 );
 CREATE TABLE IF NOT EXISTS roots (
@@ -153,9 +149,6 @@ def init() -> None:
         for col in ("noisiness", "pitch", "tonal", "attack"):   # columns added after the table first shipped
             if col not in have:
                 conn.execute(f"ALTER TABLE features ADD COLUMN {col} REAL")
-        # Owner's standing decision (Dec 2026): every library counts as cleared for commercial use,
-        # including ones added later or indexed on another Mac. An explicit "No" set in the app is kept.
-        conn.execute("UPDATE sources SET commercial_use = 1 WHERE commercial_use IS NULL")
         conn.commit()
     finally:
         conn.close()

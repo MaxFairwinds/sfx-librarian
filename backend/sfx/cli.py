@@ -30,7 +30,7 @@ def cmd_discover(a):
 def cmd_add(a):
     conn = db.connect()
     for folder in a.folders:
-        rid = ingest.add_root(conn, folder, name=a.name if len(a.folders) == 1 else None, vendor=a.vendor)
+        rid = ingest.add_root(conn, folder, name=a.name if len(a.folders) == 1 else None)
         print(f"added root {rid}: {os.path.realpath(os.path.expanduser(folder))}")
     conn.close()
     print("Run `sfx scan` to index.")
@@ -127,23 +127,9 @@ def cmd_write_back(a):
         print("Nothing was changed. Add --apply to write the tags into the files.")
 
 
-def cmd_audit(a):
-    from . import curate
-
-    with db.connect() as conn:
-        if a.csv:
-            print(curate.export_audit(conn, a.project))
-            return
-        rows = curate.audit(conn, a.project)
-    for r in rows:
-        print(f"{r['status']:<34} {r['project']:<20.20} {r['date']}  {r['name'][:60]}  [{r['library']}]")
-    bad = sum(1 for r in rows if r["status"] != "cleared")
-    print(f"{len(rows)} uses recorded, {bad} without a cleared license")
-
-
 def cmd_search(a):
     with db.connect() as conn:
-        res = searchmod.search(conn, " ".join(a.query), searchmod.Filters(commercial_only=a.commercial), a.limit)
+        res = searchmod.search(conn, " ".join(a.query), searchmod.Filters(), a.limit)
     print(f"{res['total']} matches ({res['mode']})")
     for r in res["results"]:
         print(f"{r['id']:>7}  {_fmt_dur(r['duration'])}  {(r['category'] or ''):<14.14}  {r['name'][:70]:<70}  {r['library']}")
@@ -158,10 +144,9 @@ def cmd_stats(a):
         print(f"{n} files, {(dur or 0) / 3600:.1f} hours, {(size or 0) / 1e9:.1f} GB, {dups} duplicates, {errs} unreadable")
         print(f"index: {config.DB_PATH}")
         for r in conn.execute(
-                """SELECT s.name, s.commercial_use, count(f.id) AS n FROM sources s
+                """SELECT s.name, count(f.id) AS n FROM sources s
                    LEFT JOIN files f ON f.source_id = s.id AND f.missing = 0 GROUP BY s.id ORDER BY n DESC"""):
-            lic = {1: "commercial ok", 0: "no commercial use", None: "license not confirmed"}[r["commercial_use"]]
-            print(f"{r['n']:>7}  {r['name']}  ({lic})")
+            print(f"{r['n']:>7}  {r['name']}")
 
 
 def cmd_analyze(a):
@@ -213,7 +198,7 @@ def cmd_spot(a):
     from . import spot
 
     sys.exit(spot.run(a.video, out=a.out, screenplay=a.screenplay, shot_list=a.shot_list, cues_file=a.cues,
-                      candidates=a.candidates, cleared_only=a.cleared_only, start_tc=a.start_tc,
+                      candidates=a.candidates, start_tc=a.start_tc,
                       per_shot=a.frames_per_shot, model=a.model, collection=a.collection,
                       copy_files=not a.no_files, redo=a.redo, shots_only=a.shots_only,
                       describe_with=a.describe_with))
@@ -264,8 +249,8 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("discover", help="list subfolders of a folder that contain audio")
     s.add_argument("folder"); s.set_defaults(fn=cmd_discover)
-    s = sub.add_parser("add", help="add library folders (one source/license row per folder)")
-    s.add_argument("folders", nargs="+"); s.add_argument("--name"); s.add_argument("--vendor"); s.set_defaults(fn=cmd_add)
+    s = sub.add_parser("add", help="add library folders (one library per folder)")
+    s.add_argument("folders", nargs="+"); s.add_argument("--name"); s.set_defaults(fn=cmd_add)
     s = sub.add_parser("roots", help="list library folders and whether they are present on this Mac")
     s.set_defaults(fn=cmd_roots)
     s = sub.add_parser("relocate", help="point library folders at a new location, e.g. on another Mac")
@@ -291,12 +276,9 @@ def main():
     s.add_argument("--ids", type=int, nargs="+", help="file ids; default is every file edited in the app")
     s.add_argument("--apply", action="store_true", help="actually modify the files")
     s.set_defaults(fn=cmd_write_back)
-    s = sub.add_parser("audit", help="list recorded uses of sounds with their license status")
-    s.add_argument("--project"); s.add_argument("--csv", action="store_true", help="write a CSV to data/exports")
-    s.set_defaults(fn=cmd_audit)
     s = sub.add_parser("search", help="search from the terminal")
     s.add_argument("query", nargs="+"); s.add_argument("--limit", type=int, default=20)
-    s.add_argument("--commercial", action="store_true"); s.set_defaults(fn=cmd_search)
+    s.set_defaults(fn=cmd_search)
     s = sub.add_parser("stats", help="index totals per library"); s.set_defaults(fn=cmd_stats)
     s = sub.add_parser("analyze", help="measure level, pitch, brightness and attack of every sound; resumable")
     s.add_argument("--limit", type=int, help="measure at most this many files in this run")
@@ -322,8 +304,6 @@ def main():
     s.add_argument("--cues", help="JSON file of cues to search for, instead of describing the video")
     s.add_argument("--out", help="output folder; default data/spotting/<video name>")
     s.add_argument("--candidates", type=int, default=5, help="candidates per cue (default 5)")
-    s.add_argument("--cleared-only", action="store_true",
-                   help="offer only sounds from libraries confirmed for commercial use")
     s.add_argument("--start-tc", help="timecode of the first frame, e.g. 01:00:00:00; default is the video's own, or zero")
     s.add_argument("--frames-per-shot", type=int, default=3)
     s.add_argument("--model", default="claude-opus-5-5", help="vision model that describes the shots")

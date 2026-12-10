@@ -1,6 +1,6 @@
 """Builds the result of spotting as a SoundCraft session, by running SoundCraft's own commands.
 
-Layout, the same as the REAPER project: the video first, a marker per cue, then tracks for ambiences,
+Layout: the video first, a marker per cue, then tracks for ambiences,
 hard effects and foley, with cues of one kind that overlap on separate tracks. Each cue's top candidate
 is on the track's main playlist and the alternates are on further playlists ("Alt 2", "Alt 3", ...),
 so they are auditioned by switching the track's playlist.
@@ -20,9 +20,8 @@ import socket
 import subprocess
 from pathlib import Path
 
-from . import reaper
-
-TRACKS = reaper.TRACKS
+TRACKS = [("ambience", "Ambience"), ("hard_effect", "Effects"), ("foley", "Foley")]
+EFFECT_ROOM = 10.0   # an effect's clip shows at most this much of the sound, or the cue's length if longer
 IMPORTS = {".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg", ".m4a", ".caf"}
 # frame rate -> the name SoundCraft's Session setup uses (drop-frame is chosen from the start timecode)
 FRAME_RATES = {23.976: "23.976", 24.0: "24", 25.0: "25", 29.97: "29.97", 30.0: "30", 50.0: "50", 59.94: "59.94",
@@ -32,6 +31,26 @@ SESSION_FOLDER = "soundcraft"   # inside the spotting folder: SoundCraft keeps c
 
 class SoundCraftError(Exception):
     pass
+
+
+def _take_length(cand: dict) -> float:
+    if cand.get("excerpt"):
+        return cand["excerpt"][1] - cand["excerpt"][0]
+    return float(cand.get("duration") or 0.0)
+
+
+def item_length(cue: dict, first: float) -> tuple[float, float]:
+    """How long a cue's clip is on the timeline, and its fade length, given its top candidate's length.
+
+    An ambience covers the cue; an effect shows the sound itself, up to EFFECT_ROOM or the cue's length.
+    """
+    wanted = cue["end"] - cue["start"]
+    if cue["kind"] == "ambience":
+        length = wanted if wanted >= 1 else first
+    else:
+        length = min(first, max(wanted, EFFECT_ROOM)) if first > 0 else max(wanted, 1.0)
+    length = max(length, 0.1)
+    return length, (min(0.5, length / 4) if cue["kind"] == "ambience" else 0.01)
 
 
 def find_cli() -> str | None:
@@ -157,7 +176,7 @@ def lanes(sheet: dict, kind: str) -> list[list[tuple[dict, float, float]]]:
         cands = [k for k in c["candidates"] if _source(k)]
         if c["kind"] != kind or not cands:
             continue
-        length, fade = reaper.item_length(c, reaper._take_length(cands[0]))
+        length, fade = item_length(c, _take_length(cands[0]))
         n = next((i for i, end in enumerate(ends) if end <= c["start"]), None)
         if n is None:
             out.append([])
@@ -177,7 +196,7 @@ def read_folders(sheet: dict, out: Path) -> list[Path]:
 def _place(sc, track: str, cue: dict, cand: dict, length: float, fade: float, rate: int) -> None:
     """One candidate on the track's current playlist: at the cue, cut to the item's length, faded."""
     start = float(cue["start"])
-    have = reaper._take_length(cand)
+    have = _take_length(cand)
     # A whole file used for an ambience starts where it matched; an excerpt already does.
     offset = 0.0
     if cue["kind"] == "ambience" and not cand.get("excerpt") and cand.get("match_start"):

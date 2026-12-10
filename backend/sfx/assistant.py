@@ -30,7 +30,7 @@ MAX_SHOWN = 200
 CHATS_DB = config.HOME / "chats.db"
 
 SYSTEM = """You are the assistant inside SFX Library, a Mac app a sound designer uses to find sound effects in \
-their own libraries and drag them into Logic. You help them find the right clips.
+their own libraries and drag them into their DAW. You help them find the right clips.
 
 How to work:
 - Search with search_sounds. `query` is keywords matched against names, descriptions, categories and folder names: \
@@ -47,16 +47,16 @@ softest, longest, shortest) and filter on pitch (pitched, min_pitch_hz, max_pitc
 "the punchiest", "a low drone around 60 Hz", "something in A". An octave lower is half the Hz. Sorting replaces \
 ranking by relevance, so keep the query specific when you sort.
 - When you have picks, call show_sounds with their ids, best first. That puts them in the app's main list, where the \
-user can audition them and drag them into Logic. Do this whenever you recommend sounds; the user cannot act on ids alone.
+user can audition them and drag them into their DAW. Do this whenever you recommend sounds; the user cannot act on ids alone.
 - Only add sounds to a collection when the user asks you to.
-- my_activity lists the sounds the user actually dragged into Logic or listened to lately, and says which of them \
+- my_activity lists the sounds the user actually dragged into their DAW or listened to lately, and says which of them \
 were your picks. Use it when they refer to what they used or liked before ("like the ones I used last time"), and \
 to see what kind of sound they end up choosing. Search results also note sounds they have dragged before.
 
 Spotting a video:
 - When the user wants sounds for a video (a cut, a scene, a clip), use spot_video. It finds the shots, has Claude \
 look at still frames to list what needs sound (ambiences, effects, foley), searches the library for each cue, and \
-writes a cue sheet, markers and a REAPER project. It takes from under a minute to several minutes.
+writes a cue sheet, markers and, when SoundCraft is installed, a SoundCraft session. It takes from under a minute to several minutes.
 - If they have not given the file's full path, call choose_file with kind "video" first: it opens a file picker \
 on their Mac.
 - Before the first run on a video, tell the user in one sentence that still frames of it are sent to Anthropic to \
@@ -100,8 +100,6 @@ def _line(r: dict, full: bool = False) -> str:
              features.describe(r)]
     if r.get("match_start"):
         parts.append(f"match starts at {_length(r['match_start'])}")
-    if r["commercial_use"] != 1:
-        parts.append("NOT cleared for commercial use" if r["commercial_use"] == 0 else "license not confirmed")
     if full:
         parts += [f"keywords: {r['keywords']}" if r["keywords"] and r["description"] else "",
                   f"used in: {r['used_in']}" if r["used_in"] else "", "favorite" if r["fav"] else "", r["path"]]
@@ -135,7 +133,7 @@ def _search(a: dict) -> str:
         collection = _named(c, "collections", a["collection"], "collection") if a.get("collection") else None
     channels = {"mono": 1, "stereo": 2, "multichannel": 3}.get(a.get("channels") or "")
     res = api.search(q=query, mode="auto" if query else "semantic", category=a.get("category") or None,
-                     source_id=source, commercial_only=bool(a.get("cleared_only")),
+                     source_id=source,
                      min_duration=a.get("min_seconds"), max_duration=a.get("max_seconds"), channels=channels,
                      sample_rate=None, collection_id=collection, include_duplicates=False,
                      limit=max(1, min(int(a.get("limit") or 15), 40)), offset=max(0, int(a.get("offset") or 0)),
@@ -149,7 +147,7 @@ def _search(a: dict) -> str:
     head = {"any": "No sound matches every word; these match some of them.",
             "all": "Matched by keywords only.", "error": "The query could not be read."}.get(res["mode"], "")
     used = _dragged()
-    lines = [_line(r) + (" | the user has dragged this into Logic before" if r["id"] in used else "")
+    lines = [_line(r) + (" | the user has dragged this into their DAW before" if r["id"] in used else "")
              for r in res["results"]]
     return "\n".join(filter(None, [head, f"{res['total']} found, showing {len(lines)}:", *lines]))
 
@@ -174,8 +172,7 @@ def _rows(ids: list) -> list[dict]:
 def _overview(_a: dict) -> str:
     from . import api
     f = api.facets()
-    libs = [f"{x['name']} ({x['n']}{'' if x['commercial_use'] == 1 and not x['expired'] else ', not cleared'})"
-            for x in f["libraries"] if x["n"]]
+    libs = [f"{x['name']} ({x['n']})" for x in f["libraries"] if x["n"]]
     return "\n".join([
         "Libraries: " + ("; ".join(libs) or "(none)"),
         "Categories: " + ("; ".join(f"{x['name']} ({x['n']})" for x in f["categories"]) or "(none)"),
@@ -217,7 +214,7 @@ def _my_activity(a: dict) -> str:
     order = order[:max(1, min(int(a.get("limit") or 20), 60))]
     rows = {r["id"]: r for r in _rows(order)}
     day = lambda t: time.strftime("%b %-d", time.localtime(t))
-    words = {"dragged": "dragged into Logic", "played": "listened to"}
+    words = {"dragged": "dragged into their DAW", "played": "listened to"}
     lines = []
     for i in order:
         if i in rows:
@@ -311,7 +308,7 @@ def _spot(a: dict, say, stop: threading.Event) -> str:
     try:
         code = spot.run(path, out=str(out), screenplay=texts.get("screenplay"), shot_list=texts.get("shot_list"),
                         candidates=max(1, min(int(a.get("candidates") or 5), 10)),
-                        cleared_only=bool(a.get("cleared_only")), start_tc=a.get("start_timecode") or None,
+                        start_tc=a.get("start_timecode") or None,
                         collection=collection, redo=bool(a.get("redo")), describe_with="subscription", log=log)
     except _Stopped:
         return "Stopped. What was finished is saved; running it again picks up from there."
@@ -323,7 +320,7 @@ def _spot(a: dict, say, stop: threading.Event) -> str:
         raise ValueError("Spotting did not finish:\n" + "\n".join(lines[-6:]))
     sheet = json.loads((out / "cue_sheet.json").read_text())
     report = [f"Spotted {Path(path).name}: {len(sheet['cues'])} cues. Every candidate is in the collection "
-              f"{collection!r}. Output folder: {out} (cue_sheet.csv, markers.mid, spotting.rpp, candidates/).",
+              f"{collection!r}. Output folder: {out} (cue_sheet.csv, markers.mid, candidates/, and soundcraft/spotting.scraft when SoundCraft is installed).",
               "" if sheet["search_by_meaning"] else "Candidates were matched by keywords only.",
               "Cues (number, timecode, kind, title: candidates best first):"]
     for c in sheet["cues"]:
@@ -382,7 +379,6 @@ def _tools(emit):
                  "collection": {**_STR, "description": "Only search inside this collection."},
                  "min_seconds": _NUM, "max_seconds": _NUM,
                  "channels": {"type": "string", "enum": ["mono", "stereo", "multichannel"]},
-                 "cleared_only": {"type": "boolean", "description": "Only libraries cleared for commercial use."},
                  "sort_by": {"type": "string", "enum": list(search.SORTS),
                              "description": "Order by a measured property instead of relevance."},
                  "pitched": {"type": "boolean", "description": "true: only sounds with one clear pitch; false: only unpitched."},
@@ -397,7 +393,7 @@ def _tools(emit):
             wrap(lambda a: "\n".join(_line(r, full=True) for r in _rows(a["sound_ids"][:40])) or "No such sounds.")),
         tool("library_overview", "List the libraries, categories and collections, with how many sounds each has.",
              {"type": "object", "properties": {}})(wrap(_overview)),
-        tool("my_activity", "Sounds the user dragged into Logic or listened to recently, most telling first, with "
+        tool("my_activity", "Sounds the user dragged into their DAW or listened to recently, most telling first, with "
              "how often and whether each was one of your picks.", {"type": "object", "properties": {
                  "kind": {"type": "string", "enum": ["dragged", "played"], "description": "Leave out for both."},
                  "days": {**_NUM, "description": "How far back to look (default 30)."},
@@ -412,7 +408,7 @@ def _tools(emit):
              {"type": "object", "properties": {"path": {**_STR, "description": "Full path of the file."},
                                                "limit": {"type": "integer"}}, "required": ["path"]})(wrap(_like_file)),
         tool("spot_video", "Spot a video: list what needs sound from its picture and find library candidates for "
-             "each cue. Writes a cue sheet, markers and a REAPER project, and puts the candidates in a collection.",
+             "each cue. Writes a cue sheet, markers and a SoundCraft session, and puts the candidates in a collection.",
              {"type": "object", "properties": {
                  "video": {**_STR, "description": "Full path of the video file."},
                  "collection": {**_STR, "description": "Collection for the candidates (default \"Spot: <video name>\")."},
@@ -420,7 +416,6 @@ def _tools(emit):
                  "screenplay": {**_STR, "description": "Path of a text file with the screenplay, if the user has one."},
                  "shot_list": {**_STR, "description": "Path of a text file with the shot list, if the user has one."},
                  "candidates": {"type": "integer", "description": "Candidates per cue (default 5)."},
-                 "cleared_only": {"type": "boolean", "description": "Only libraries cleared for commercial use."},
                  "redo": {"type": "boolean", "description": "Describe the video again instead of reusing the cues "
                                                            "saved by an earlier run. Only when the user asks."}},
               "required": ["video"]})(spot_video),
@@ -638,13 +633,13 @@ class Conversation:
 def _explain(message: str) -> str:
     low = message.lower()
     if "log in" in low or "login" in low or "authenticat" in low or "api key" in low:
-        return (f"{message} Claude is not signed in on this Mac. In Terminal, in the backend folder, run "
-                "`uv run sfx assistant-login` and sign in with your Claude account, then ask again.").strip()
+        return (f"{message} Claude is not signed in on this Mac. Click Sign in to Claude below, sign in with "
+                "your Claude account in the browser, then ask again.").strip()
     return message
 
 
 def cli_path() -> str:
-    """The Claude Code program that came with the SDK package (used by `sfx assistant-login`)."""
+    """The Claude Code program that came with the SDK package (used to sign in and to check the sign-in)."""
     import claude_agent_sdk
     from pathlib import Path
     found = sorted(Path(claude_agent_sdk.__file__).parent.glob("_bundled/claude*"))
@@ -664,6 +659,43 @@ class ChatMessage(BaseModel):
     message: str
     selected: list[int] = []
     chat_id: int | None = None   # a saved chat to continue; none starts a new one
+
+
+@router.get("/assistant/account")
+def account():
+    """Whether Claude can be reached from this Mac, and how: an API key in the environment, or the Claude
+    account signed in here. Says nothing about who the account belongs to."""
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        return {"signed_in": True, "method": "api_key", "plan": None}
+    try:
+        got = subprocess.run([cli_path(), "auth", "status"], capture_output=True, text=True, timeout=30,
+                             stdin=subprocess.DEVNULL)
+        info = json.loads(got.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return {"signed_in": False, "method": None, "plan": None, "problem": str(e)[:200]}
+    return {"signed_in": bool(info.get("loggedIn")), "method": info.get("authMethod"),
+            "plan": info.get("subscriptionType")}
+
+
+@router.post("/assistant/sign-in")
+def sign_in():
+    """Open a Terminal window running Claude's own sign-in, which opens the browser. The app never sees the
+    password or the token: Claude Code keeps the sign-in, the same way it does for its own use."""
+    try:
+        cli = cli_path()
+    except FileNotFoundError as e:
+        raise HTTPException(500, str(e))
+    config.CACHE.mkdir(parents=True, exist_ok=True)
+    script = config.CACHE / "Sign in to Claude.command"
+    quoted = "'" + cli.replace("'", "'\\''") + "'"
+    script.write_text("#!/bin/sh\ncd \"$HOME\"\nclear\n"
+                      "echo 'Signing SFX Library in to Claude. Your browser will open: sign in there with your "
+                      "Claude account.'\necho\n"
+                      f"{quoted} auth login\n"
+                      "echo\necho 'You can close this window and go back to SFX Library.'\n")
+    script.chmod(0o755)
+    subprocess.Popen(["open", str(script)])
+    return {"ok": True}
 
 
 @router.post("/chat")

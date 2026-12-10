@@ -15,7 +15,7 @@ KINDS = ["ambience", "hard_effect", "foley"]
 SYSTEM = """You are spotting sound effects for a film edit. The sound editor has a picture-locked cut \
 and a large library of commercial sound effects. For each shot you are shown a few still frames in \
 order, with the shot's start and end time in seconds from the start of the video. From them, list the \
-sound effects the shot needs. The editor will audition candidates for each cue in Logic and place \
+sound effects the shot needs. The editor will audition candidates for each cue in their DAW and place \
 the keepers by hand, so a cue is a prompt to go looking for a sound, not a final decision.
 
 What to list:
