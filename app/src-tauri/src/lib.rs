@@ -1,47 +1,204 @@
 //! Native shell: a window for the web UI, native file drag-out (the drag plugin),
 //! and starting/stopping the Python search backend.
+//!
+//! Two ways to find the backend:
+//! - built from a checkout (`npm run app`): the checkout's `backend/.venv`, as set up with `uv sync`;
+//! - the downloadable build (`sh dist.sh`): the backend's source and the `uv` program are inside the app.
+//!   On first launch `uv` downloads Python and the backend's packages into
+//!   `~/Library/Application Support/SFX Library`, where the index and chats are kept too.
 
+use std::fs::{self, File};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use tauri::{Manager, RunEvent};
+use tauri::{AppHandle, Manager, RunEvent};
 
-const PORT: u16 = 47810;
+/// The backend's port. SFX_PORT moves it, as it does for the backend itself (the window's UI still
+/// expects 47810, so that is for testing the shell only).
+fn port() -> u16 {
+    std::env::var("SFX_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(47810)
+}
+/// True in the downloadable build (dist.sh compiles with `--cfg sfx_dist`).
+const DIST: bool = cfg!(sfx_dist);
+/// The checkout this app was built from. Left out of the downloadable build, which never uses it.
+#[cfg(not(sfx_dist))]
+const CHECKOUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../backend");
+#[cfg(sfx_dist)]
+const CHECKOUT: &str = "";
 
-struct Backend(Mutex<Option<Child>>);
+#[derive(Default)]
+struct Backend {
+    /// The program this app started and stops on quit: the first-launch install, then the backend.
+    child: Mutex<Option<Child>>,
+    /// "" (nothing to report), "installing", or "failed: <what to do>". Shown by the UI while it waits.
+    setup: Mutex<String>,
+    quitting: AtomicBool,
+}
+
+impl Backend {
+    fn say(&self, text: &str) {
+        *self.setup.lock().unwrap() = text.to_string();
+    }
+}
+
+/// What the window shows while the backend is not answering yet.
+#[tauri::command]
+fn setup_state(state: tauri::State<Backend>) -> String {
+    state.setup.lock().unwrap().clone()
+}
 
 fn backend_running() -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], PORT));
+    let addr = SocketAddr::from(([127, 0, 0, 1], port()));
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
-/// Folder holding the Python backend. Defaults to the checkout this app was
+/// Folder holding the Python backend of a checkout. Defaults to the checkout this app was
 /// built from; set SFX_BACKEND_DIR to point somewhere else.
-fn backend_dir() -> PathBuf {
+fn checkout_dir() -> PathBuf {
     std::env::var_os("SFX_BACKEND_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../backend")))
+        .unwrap_or_else(|| PathBuf::from(CHECKOUT))
 }
 
-fn start_backend() -> Option<Child> {
-    if backend_running() {
-        return None; // already started by hand (`uv run sfx serve`); leave it alone
+fn serve(python: &Path, dir: &Path) -> Command {
+    let mut cmd = Command::new(python);
+    cmd.args(["-m", "sfx.cli", "serve", "--quiet"]).current_dir(dir).stdin(Stdio::null());
+    cmd
+}
+
+/// Hand the child to the app so quitting stops it. Returns false when the app is already quitting.
+fn keep(state: &Backend, mut child: Child) -> bool {
+    let mut slot = state.child.lock().unwrap();
+    if state.quitting.load(Ordering::SeqCst) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
     }
-    let dir = backend_dir();
-    match Command::new(dir.join(".venv/bin/python"))
-        .args(["-m", "sfx.cli", "serve", "--quiet"])
-        .current_dir(&dir)
-        .stdin(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => Some(child),
-        Err(e) => {
-            eprintln!("could not start the backend in {}: {e}", dir.display());
-            None
+    *slot = Some(child);
+    true
+}
+
+/// Wait for the kept child to finish. None when quitting took it away first.
+fn wait_kept(state: &Backend) -> Option<bool> {
+    loop {
+        {
+            let mut slot = state.child.lock().unwrap();
+            match slot.as_mut() {
+                None => return None,
+                Some(child) => {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        *slot = None;
+                        return Some(status.success());
+                    }
+                }
+            }
         }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// True on Apple silicon, also when this program itself runs translated as an Intel one.
+fn apple_silicon() -> bool {
+    Command::new("/usr/sbin/sysctl")
+        .args(["-n", "hw.optional.arm64"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+        .unwrap_or(cfg!(target_arch = "aarch64"))
+}
+
+/// The downloadable build: install or update the backend's Python environment, then start the backend.
+fn start_packaged(app: &AppHandle) {
+    let state = app.state::<Backend>();
+    let fail = |what: String| state.say(&format!("failed: {what}"));
+    let Ok(resources) = app.path().resource_dir() else { return fail("the app's own files were not found".into()) };
+    let support = match std::env::var_os("SFX_SUPPORT_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => match app.path().data_dir() {
+            Ok(dir) => dir.join("SFX Library"),
+            Err(e) => return fail(format!("no Application Support folder: {e}")),
+        },
+    };
+    let backend = resources.join("backend");
+    let uv = resources.join("bin").join(if apple_silicon() { "uv-aarch64" } else { "uv-x86_64" });
+    let venv = support.join("venv");
+    let python = venv.join("bin/python");
+    let log_path = support.join("setup.log");
+    if let Err(e) = fs::create_dir_all(&support) {
+        return fail(format!("could not create {}: {e}", support.display()));
+    }
+    let first = !python.exists();
+    if first {
+        state.say("installing");
+    }
+
+    // Quick when nothing changed; after an app update it brings the packages in line with the new version.
+    let log = File::create(&log_path).and_then(|f| Ok((f.try_clone()?, f)));
+    let mut sync = Command::new(&uv);
+    sync.args(["sync", "--frozen", "--no-install-project", "--no-dev", "--project"])
+        .arg(&backend)
+        .env("UV_PROJECT_ENVIRONMENT", &venv)
+        .env("UV_CACHE_DIR", support.join("uv-cache"))
+        .env("UV_PYTHON_INSTALL_DIR", support.join("python"))
+        .env("UV_PYTHON_PREFERENCE", "only-managed")
+        .env("UV_NO_PROGRESS", "1")
+        .stdin(Stdio::null());
+    if let Ok((out, err)) = log {
+        sync.stdout(out).stderr(err);
+    }
+    let synced = match sync.spawn() {
+        Ok(child) => {
+            if !keep(&state, child) {
+                return;
+            }
+            match wait_kept(&state) {
+                Some(ok) => ok,
+                None => return, // quitting
+            }
+        }
+        Err(e) => {
+            eprintln!("could not run {}: {e}", uv.display());
+            false
+        }
+    };
+    if !synced && !python.exists() {
+        return fail(format!(
+            "the first-time setup did not finish. It needs an internet connection; quit and open the app to try again. Details are in {}",
+            log_path.display()
+        ));
+    }
+    // An update that could not be fetched (no connection) still leaves the installed environment usable.
+
+    let mut cmd = serve(&python, &backend);
+    cmd.env("SFX_HOME", support.join("data")).env("PYTHONPYCACHEPREFIX", support.join("pycache"));
+    match cmd.spawn() {
+        Ok(child) => {
+            if keep(&state, child) {
+                state.say("");
+            }
+        }
+        Err(e) => fail(format!("could not start the search backend: {e}")),
+    }
+}
+
+fn start_backend(app: &AppHandle) {
+    if backend_running() {
+        return; // already started by hand (`uv run sfx serve`); leave it alone
+    }
+    if DIST {
+        let app = app.clone();
+        std::thread::spawn(move || start_packaged(&app));
+        return;
+    }
+    let dir = checkout_dir();
+    match serve(&dir.join(".venv/bin/python"), &dir).spawn() {
+        Ok(child) => {
+            keep(&app.state::<Backend>(), child);
+        }
+        Err(e) => eprintln!("could not start the backend in {}: {e}", dir.display()),
     }
 }
 
@@ -49,17 +206,21 @@ fn start_backend() -> Option<Child> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_drag::init())
-        .manage(Backend(Mutex::new(None)))
+        .manage(Backend::default())
+        .invoke_handler(tauri::generate_handler![setup_state])
         .setup(|app| {
-            *app.state::<Backend>().0.lock().unwrap() = start_backend();
+            start_backend(app.handle());
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while building the app")
         .run(|app, event| {
             if let RunEvent::Exit = event {
-                // Only stops a backend this app started itself.
-                if let Some(mut child) = app.state::<Backend>().0.lock().unwrap().take() {
+                // Only stops what this app started itself.
+                let state = app.state::<Backend>();
+                state.quitting.store(true, Ordering::SeqCst);
+                let child = state.child.lock().unwrap().take();
+                if let Some(mut child) = child {
                     let _ = child.kill();
                     let _ = child.wait();
                 }

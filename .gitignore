@@ -6,3 +6,5 @@ __pycache__/
 app/src-tauri/target/
 app/src-tauri/gen/
 .DS_Store
+app/src-tauri/dist-res/
+app/release/

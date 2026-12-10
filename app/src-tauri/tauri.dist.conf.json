@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "dist-res/backend/": "backend/",
+      "dist-res/bin/": "bin/"
+    },
+    "macOS": { "signingIdentity": "-" }
+  }
+}

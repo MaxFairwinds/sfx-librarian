@@ -7,6 +7,9 @@ edition = "2021"
 name = "sfx_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(sfx_dist)"] }
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
