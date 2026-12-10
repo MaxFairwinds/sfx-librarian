@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import { initChat } from "./chat";
 import { initSuggest } from "./suggest";
@@ -56,6 +57,9 @@ function fmtFormat(r: Row): string {
 
 let toastTimer = 0;
 function toast(msg: string) {
+  // An open dialog covers the rest of the page, so the message has to sit inside it to be seen.
+  const host = document.querySelector("dialog[open]") ?? document.body;
+  if (els.toast.parentElement !== host) host.append(els.toast);
   els.toast.textContent = msg;
   els.toast.hidden = false;
   clearTimeout(toastTimer);
@@ -321,10 +325,13 @@ function activeProject(): Collection | null {
   return facets.collections.find((c) => c.id === collectionId && c.id !== FAVORITES) ?? null;
 }
 
+let draggingOut = false;
 async function dragOut(getPaths: () => Promise<string[]>, rows: Row[]) {
   if (!inTauri) { toast("Dragging files out works in the Mac app, not in the browser."); return; }
   try {
+    draggingOut = true; // a sound dragged out and let go over this window is not a file dropped on the app
     await startDrag({ item: await getPaths(), icon: dragIcon, mode: "copy" }, (ev) => {
+      window.setTimeout(() => (draggingOut = false), 300);
       // Dropped while a project collection is open: record that the sound was used in it.
       const project = activeProject();
       if (ev.result !== "Dropped") return;
@@ -332,6 +339,7 @@ async function dragOut(getPaths: () => Promise<string[]>, rows: Row[]) {
       if (project) void markUsed(rows, project.name, true);
     });
   } catch (e) {
+    draggingOut = false;
     toast(`Drag failed: ${(e as Error).message ?? e}`);
   }
 }
@@ -460,6 +468,9 @@ els.libTable.addEventListener("change", async (e) => {
 });
 
 let scanWasRunning = false, embedRunning = false;
+// False until the backend answers; in the downloaded app that includes the first-launch setup.
+let ready = false;
+const NOT_READY = "SFX Library is still starting up. The first launch takes a few minutes; try again when the list appears.";
 async function pollStatus() {
   try {
     const s = await api.status();
@@ -494,6 +505,45 @@ async function pollStatus() {
 }
 
 // ---------------------------------------------------------------- match a file, suggestions
+// ---------------------------------------------------------------- files dropped on the window
+// A folder becomes a library, a sound lists the library sounds like it, a video goes to the assistant to spot.
+const SOUND_EXTS = new Set(["wav", "bwf", "aif", "aiff", "flac", "mp3", "ogg", "w64", "m4a", "caf"]);
+const VIDEO_EXTS = new Set(["mov", "mp4", "m4v", "mkv", "webm", "avi", "mxf"]);
+async function dropped(paths: string[]) {
+  if (!ready) { toast(NOT_READY); return; }
+  const ext = (p: string) => (p.includes(".") ? p.split(".").pop()!.toLowerCase() : "");
+  const base = (p: string) => p.replace(/\/+$/, "").split("/").pop() ?? p;
+  const video = paths.find((p) => VIDEO_EXTS.has(ext(p)));
+  const sound = paths.find((p) => SOUND_EXTS.has(ext(p)));
+  const others = paths.filter((p) => !VIDEO_EXTS.has(ext(p)) && !SOUND_EXTS.has(ext(p)));
+  let added = 0;
+  for (const p of others) {
+    try { await api.addRoot(p); added++; } catch { /* not a folder */ }
+  }
+  if (added) {
+    await refreshFacets();
+    await api.scan();
+    scanWasRunning = true;
+    toast(added === 1 ? `Added the library “${base(others[0])}”; scanning it now` : `Added ${added} libraries; scanning them now`);
+    void pollStatus();
+  } else if (video) {
+    chat.prefill(`Spot this video: ${video}`);
+  } else if (sound) {
+    setSimilar({ label: `Like: ${base(sound)}`, run: () => api.similarFile(sound) });
+  } else {
+    toast("Drop a folder of sounds to add it as a library, a sound to find ones like it, or a video to spot it.");
+  }
+}
+if (inTauri) {
+  void getCurrentWebview().onDragDropEvent((ev) => {
+    const hint = $("drop-hint");
+    if (draggingOut) { hint.hidden = true; return; }
+    if (ev.payload.type === "enter" || ev.payload.type === "over") hint.hidden = false;
+    else if (ev.payload.type === "leave") hint.hidden = true;
+    else if (ev.payload.type === "drop") { hint.hidden = true; void dropped(ev.payload.paths).catch((e) => toast((e as Error).message)); }
+  });
+}
+
 $("btn-match").addEventListener("click", async () => {
   try {
     const { path } = await api.pickFile("audio");
@@ -679,6 +729,7 @@ $("lib-add").addEventListener("click", async () => {
   try { await api.addRoot(input.value.trim()); input.value = ""; await refreshFacets(); toast("Folder added. Scan to index it."); } catch (e) { toast((e as Error).message); }
 });
 $("lib-choose").addEventListener("click", async () => {
+  if (!ready) { toast(NOT_READY); return; }
   try {
     const { path } = await api.pickFile("folder");
     if (!path) return;
@@ -736,6 +787,7 @@ async function start() {
       : i < 40 ? "Starting the search backend…" : "The search backend is not answering on port 47810. Start it with: uv run sfx serve");
     await new Promise((r) => setTimeout(r, 500));
   }
+  ready = true;
   await refreshFacets();
   els.q.value = new URLSearchParams(location.search).get("q") ?? ""; // lets a link or script open the app on a query
   await runSearch();

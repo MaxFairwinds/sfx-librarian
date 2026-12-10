@@ -260,5 +260,9 @@ export function initChat(hooks: ChatHooks) {
   setOpen(localStorage.getItem("chat-open") === "1");
   if (chatId) void openChat(chatId); // pick up where the last session left off
 
-  return { open: () => setOpen(true) };
+  return {
+    open: () => setOpen(true),
+    /** Open the panel with this text in the message box, ready to send. */
+    prefill: (text: string) => { setOpen(true); void showPast(false); input.value = text; input.focus(); },
+  };
 }

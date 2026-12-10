@@ -161,3 +161,7 @@ dialog#suggest { width: min(1250px, 96vw); }
 .filters select#f-sort { max-width: 150px; }
 #player > * { min-width: 0; }
 #scan-status:not(:empty) { min-width: 150px; }
+
+#drop-hint { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.55); border: 2px dashed var(--accent); pointer-events: none; }
+#drop-hint[hidden] { display: none; }
+#drop-hint div { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px 26px; line-height: 1.9; text-align: center; font-size: 14px; }
