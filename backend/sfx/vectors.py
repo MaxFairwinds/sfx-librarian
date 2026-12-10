@@ -119,6 +119,127 @@ def embed_all(model_name: str | None = None, limit: int | None = None,
         conn.close()
 
 
+# --- embedding on another Mac ---------------------------------------------------------
+# Same idea as features.measure_to: a faster Mac with a copy of the audio does the listening and sends back
+# only the results, which are matched to this Mac's files by content hash.
+
+def worklist(out_path: str, root_ids: list[int], parent: str) -> int:
+    """Write a small file listing the files of the given library folders that still need a vector, with their
+    paths as they are on the other Mac: each library folder directly inside `parent`."""
+    import os
+
+    conn = db.connect()
+    try:
+        model = active_model(conn)
+        out = sqlite3.connect(out_path)
+        out.execute("DROP TABLE IF EXISTS files")
+        out.execute("CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT, hash TEXT, root_id INTEGER, "
+                    "missing INTEGER, dup_of INTEGER, error TEXT)")
+        out.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+        out.execute("INSERT OR REPLACE INTO settings VALUES ('embed_model', ?)", (model,))
+        n = 0
+        for root_id in root_ids:
+            root = conn.execute("SELECT path FROM roots WHERE id = ?", (root_id,)).fetchone()["path"]
+            there = os.path.join(parent, os.path.basename(root.rstrip("/")))
+            for r in conn.execute(
+                    """SELECT f.id, f.path, f.hash FROM files f WHERE f.root_id = ? AND f.missing = 0
+                         AND f.dup_of IS NULL AND f.error IS NULL AND NOT EXISTS
+                         (SELECT 1 FROM embeddings e WHERE e.file_id = f.id AND e.model = ? AND e.seg_start = ?)""",
+                    (root_id, model, FILE_VEC)):
+                out.execute("INSERT INTO files VALUES (?,?,?,?,0,NULL,NULL)",
+                            (r["id"], there + r["path"][len(root.rstrip("/")):], r["hash"], root_id))
+                n += 1
+        out.commit()
+        out.close()
+        return n
+    finally:
+        conn.close()
+
+
+def embed_to(out_path: str, index_path: str, progress: Callable[[dict], None] | None = None) -> dict:
+    """Embed and measure the files listed in `index_path` (read only; a worklist or a whole index) and write the
+    results to `out_path`. Resumable."""
+    from . import clap, features
+
+    src = sqlite3.connect(f"file:{index_path}?mode=ro", uri=True)
+    model_name = (src.execute("SELECT value FROM settings WHERE key = 'embed_model'").fetchone() or [None])[0] \
+        or clap.DEFAULT_MODEL
+    out = sqlite3.connect(out_path)
+    out.execute("CREATE TABLE IF NOT EXISTS embedded (hash TEXT, seg_start REAL, model TEXT, vec BLOB, "
+                "PRIMARY KEY (hash, seg_start, model))")
+    out.execute(f"CREATE TABLE IF NOT EXISTS measured (hash TEXT PRIMARY KEY, file_id INTEGER, ok INTEGER, "
+                f"{', '.join(c + ' REAL' for c in features.COLUMNS)})")
+    done = {r[0] for r in out.execute("SELECT hash FROM embedded WHERE seg_start = ?", (FILE_VEC,))}
+    todo = [r for r in src.execute("SELECT id, path, hash FROM files WHERE missing = 0 AND dup_of IS NULL "
+                                   "AND error IS NULL AND hash IS NOT NULL ORDER BY root_id, id") if r[2] not in done]
+    src.close()
+    totals = {"model": model_name, "todo": len(todo), "embedded": 0, "failed": 0, "seconds": 0.0}
+    if not todo:
+        return totals
+    model = clap.Clap(model_name)
+    totals["device"] = model.device
+    t0, report = time.time(), progress or (lambda _: None)
+
+    def load(row):
+        try:
+            windows = clap.load_windows(row[1])
+            return row, windows, features.measure([w for _, w in windows]) if windows else None
+        except Exception:
+            return row, [], None
+
+    chunk = 32
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for i in range(0, len(todo), chunk):
+            for (file_id, _path, digest), windows, measured in pool.map(load, todo[i:i + chunk]):
+                if not windows:
+                    totals["failed"] += 1
+                    continue
+                try:
+                    vec, segs = clap.file_vectors(model, windows)
+                except Exception:
+                    totals["failed"] += 1
+                    continue
+                rows = [(digest, FILE_VEC, model_name, vec.tobytes())]
+                if len(segs) > 1 and segs[-1][0] + clap.WINDOW >= clap.SEGMENT_MIN:
+                    rows += [(digest, float(s), model_name, v.tobytes()) for s, v in segs]
+                out.executemany("INSERT OR REPLACE INTO embedded VALUES (?,?,?,?)", rows)
+                out.execute(f"INSERT OR REPLACE INTO measured VALUES (?,?,?{',?' * len(features.COLUMNS)})",
+                            [digest, file_id, 1] + [(measured or {}).get(k) for k in features.COLUMNS])
+                totals["embedded"] += 1
+            out.commit()
+            totals["seconds"] = round(time.time() - t0, 1)
+            report({"phase": "embedding", "done": min(i + chunk, len(todo)), "total": len(todo),
+                    "seconds": totals["seconds"]})
+    out.close()
+    return totals
+
+
+def import_from(path: str) -> dict:
+    """Read vectors made elsewhere (embed_to) into this index, for files that have none. Matched by content hash."""
+    db.init()
+    conn = db.connect()
+    try:
+        model = active_model(conn)
+        src = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        got: dict[str, list] = {}
+        for digest, start, vec in src.execute("SELECT hash, seg_start, vec FROM embedded WHERE model = ?", (model,)):
+            got.setdefault(digest, []).append((start, vec))
+        src.close()
+        want = conn.execute(
+            """SELECT f.id, f.hash FROM files f WHERE f.missing = 0 AND f.hash IS NOT NULL AND NOT EXISTS
+               (SELECT 1 FROM embeddings e WHERE e.file_id = f.id AND e.model = ? AND e.seg_start = ?)""",
+            (model, FILE_VEC)).fetchall()
+        rows = [(r["id"], start, model, vec) for r in want for start, vec in got.get(r["hash"], [])]
+
+        def save():
+            conn.executemany("INSERT OR REPLACE INTO embeddings (file_id, seg_start, model, vec) VALUES (?,?,?,?)", rows)
+            conn.execute(f"DELETE FROM embed_errors WHERE file_id IN ({','.join(str(r['id']) for r in want if r['hash'] in got) or 'NULL'})")
+        db.write(conn, save)
+        return {"files_in_file": len(got), "imported": sum(1 for r in want if r["hash"] in got)}
+    finally:
+        conn.close()
+
+
 # --- in-memory index --------------------------------------------------------------
 
 class VectorIndex:

@@ -95,7 +95,16 @@ def cmd_embed(a):
             sys.stderr.write(f"{p['phase']}… ({p['total']} files to embed)\n")
         sys.stderr.flush()
 
-    t = vectors.embed_all(a.model, a.limit, progress)
+    if a.worklist:
+        n = vectors.worklist(a.worklist, a.root or [], a.under)
+        print(f"{n} files listed in {a.worklist}")
+        return
+    if a.read:
+        from . import features
+        print(", ".join(f"{k} {v}" for k, v in vectors.import_from(a.read).items()))
+        print(", ".join(f"{k} {v}" for k, v in features.import_from(a.read).items()))
+        return
+    t = vectors.embed_to(a.to, a.index, progress) if a.to else vectors.embed_all(a.model, a.limit, progress)
     sys.stderr.write("\n")
     print(", ".join(f"{k} {v}" for k, v in t.items()))
 
@@ -269,6 +278,14 @@ def main():
     s.add_argument("--limit", type=int, help="embed at most this many files in this run")
     s.add_argument("--model", choices=["clap-general", "clap-unfused"],
                    help="switching model discards the existing embeddings")
+    s.add_argument("--worklist", metavar="FILE", help="write the files of --root libraries that need a vector to "
+                                                      "FILE, for another Mac to embed")
+    s.add_argument("--root", type=int, action="append", help="with --worklist: a library folder id (repeatable)")
+    s.add_argument("--under", help="with --worklist: the folder on the other Mac that holds those library folders")
+    s.add_argument("--to", metavar="FILE", help="on another Mac: embed the files listed in --index and write the "
+                                                "results to FILE")
+    s.add_argument("--index", help="with --to: the worklist (or index) to take the file list from")
+    s.add_argument("--read", metavar="FILE", help="read results written with --to into this Mac's index")
     s.set_defaults(fn=cmd_embed)
     s = sub.add_parser("write-back", help="write edited metadata into the audio files (lists only, unless --apply)")
     s.add_argument("--ids", type=int, nargs="+", help="file ids; default is every file edited in the app")
