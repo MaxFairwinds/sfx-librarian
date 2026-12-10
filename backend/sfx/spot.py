@@ -19,9 +19,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import config, describe, reaper, soundcraft, video
+from . import config, describe, soundcraft, video
 
-LICENSE = {1: "cleared", 0: "no commercial use", None: "not confirmed"}
 MATCHED = {"hybrid": "words and sound", "all": "all words", "any": "some words", "similar": "sound"}
 
 
@@ -156,10 +155,10 @@ def sync_hints(cue: dict, onsets: list[tuple[float, float]], limit: int = 8) -> 
 
 # --- candidates -----------------------------------------------------------------
 
-def find_candidates(api: Api, cue: dict, n: int, cleared_only: bool, semantic: bool) -> list[dict]:
+def find_candidates(api: Api, cue: dict, n: int, semantic: bool) -> list[dict]:
     length = cue["end"] - cue["start"]
     words, sentence = cue["keywords"].strip(), cue["description"].strip()
-    base = {"commercial_only": "true" if cleared_only else None, "limit": n * 3}
+    base = {"limit": n * 3}
     if words:
         # Without a description there is nothing to match by sound; made-up words must not pull in sound-alikes.
         base.update(q=words, meaning=sentence or None, mode="auto" if sentence else "keyword")
@@ -184,7 +183,7 @@ def find_candidates(api: Api, cue: dict, n: int, cleared_only: bool, semantic: b
         take(api.get("/search", **base))
     if found and len(found) < n:
         try:
-            take(api.get("/similar", file_id=found[0]["id"], commercial_only=base["commercial_only"], limit=n * 3),
+            take(api.get("/similar", file_id=found[0]["id"], limit=n * 3),
                  "sounds like candidate 1")
         except urllib.error.HTTPError:
             pass   # the top candidate has no embedding yet
@@ -220,7 +219,7 @@ def candidate_file(api: Api, cue: dict, cand: dict, rank: int, tc: str, folder: 
 # --- output ---------------------------------------------------------------------
 
 COLUMNS = ["cue", "timecode_in", "timecode_out", "seconds_in", "length", "shot", "kind", "title", "description",
-           "keywords", "note", "sync_hints", "rank", "sound", "library", "license", "sound_length", "channels",
+           "keywords", "note", "sync_hints", "rank", "sound", "library", "sound_length", "channels",
            "starts_at", "matched_by", "candidate_file", "original_path", "file_id"]
 
 
@@ -239,13 +238,12 @@ def write_outputs(out: Path, sheet: dict, log=lambda s: None) -> Path | None:
                 w.writerow(row)
             for k in c["candidates"]:
                 w.writerow({**row, "rank": k["rank"], "sound": k["name"], "library": k["library"],
-                            "license": k["license"], "sound_length": round(k["duration"] or 0, 2), "channels": k["channels"],
+                            "sound_length": round(k["duration"] or 0, 2), "channels": k["channels"],
                             "starts_at": k["match_start"] if k["match_start"] is not None else "",
                             "matched_by": k["matched_by"], "candidate_file": k["candidate_file"],
                             "original_path": k["path"], "file_id": k["file_id"]})
     markers = [(c["start"], f"{c['id']:03d} {c['title']}") for c in sheet["cues"]]
     (out / "markers.mid").write_bytes(video.marker_midi(markers, sheet["duration"]))
-    (out / "spotting.rpp").write_text(reaper.project(sheet, out), encoding="utf-8")
     (out / "markers.txt").write_text("".join(f"{c['timecode_in']}\t{c['id']:03d} {c['title']}\n" for c in sheet["cues"]))
     try:   # the other outputs are written by now, and none of them depends on SoundCraft
         return soundcraft.write(sheet, out, log=log)
@@ -255,7 +253,7 @@ def write_outputs(out: Path, sheet: dict, log=lambda s: None) -> Path | None:
 
 
 def run(path: str, out: str | None = None, screenplay: str | None = None, shot_list: str | None = None,
-        cues_file: str | None = None, candidates: int = 5, cleared_only: bool = False,
+        cues_file: str | None = None, candidates: int = 5,
         start_tc: str | None = None, per_shot: int = 3, model: str = describe.DEFAULT_MODEL,
         collection: str | None = None, copy_files: bool = True, redo: bool = False, shots_only: bool = False,
         port: int = config.PORT, log=print, describe_with: str = "auto") -> int:
@@ -328,8 +326,6 @@ def run(path: str, out: str | None = None, screenplay: str | None = None, shot_l
             log("The app that is running started before this update. Quit and reopen it, then run this again.")
             return 3
         semantic = api.wait_for_model(log)
-        if cleared_only and api.get("/search", q="", commercial_only="true", limit=1)["total"] == 0:
-            log("\nNo library is marked as cleared for commercial use, so --cleared-only leaves no candidates.\n")
         folder = out_dir / "candidates"
         if copy_files:
             shutil.rmtree(folder, ignore_errors=True)
@@ -341,9 +337,9 @@ def run(path: str, out: str | None = None, screenplay: str | None = None, shot_l
             c["sync"] = sync_hints(c, onsets)
             c["sync_timecodes"] = [tc(t) for t in c["sync"]]
             c["candidates"] = []
-            for rank, r in enumerate(find_candidates(api, c, candidates, cleared_only, semantic), 1):
+            for rank, r in enumerate(find_candidates(api, c, candidates, semantic), 1):
                 cand = {"rank": rank, "file_id": r["id"], "id": r["id"], "name": r["name"], "library": r["library"],
-                        "license": LICENSE[r["commercial_use"]], "duration": r["duration"], "channels": r["channels"],
+                        "duration": r["duration"], "channels": r["channels"],
                         "sample_rate": r["sample_rate"], "description": r["description"], "path": r["path"],
                         "match_start": r.get("match_start"), "matched_by": r["matched_by"], "candidate_file": ""}
                 if copy_files:
@@ -358,13 +354,12 @@ def run(path: str, out: str | None = None, screenplay: str | None = None, shot_l
         api.stop()
 
     session = write_outputs(out_dir, {"video": path, "fps": info.fps, "duration": info.duration, "start_timecode": tc0,
-                                      "cleared_only": cleared_only, "search_by_meaning": semantic, "cues": cues}, log)
+                                      "search_by_meaning": semantic, "cues": cues}, log)
     log(f"\n{len(cues)} cues, {empty} without candidates. Written to {out_dir}:")
     log("  cue_sheet.csv, cue_sheet.json   the cues with their candidates")
     log("  markers.mid, markers.txt        one marker per cue")
-    log("  spotting.rpp                    REAPER project: video, markers, and each cue's candidates as takes")
     if session:
-        log(f"  {session.relative_to(out_dir)}    SoundCraft session: the same layout, alternates on playlists")
+        log(f"  {session.relative_to(out_dir)}    SoundCraft session: video, markers, alternates on playlists")
     elif not soundcraft.find_cli():
         log("  (no SoundCraft session: soundcraft-cli is not installed; set SFX_SOUNDCRAFT_CLI to its path)")
     if copy_files:

@@ -8,17 +8,13 @@ from dataclasses import dataclass
 
 from .db import FAVORITES_ID
 
-# A license counts as cleared only if it is marked Yes and has not run out (same rule as curate.LICENSE_SQL).
-LICENSE_SQL = """CASE WHEN s.commercial_use = 1 AND s.access_ends IS NOT NULL AND s.access_ends != ''
-                           AND s.access_ends < date('now') THEN 0 ELSE s.commercial_use END"""
-
 # bm25 column weights: name, fx_name, description, keywords, category, library, folders
 _WEIGHTS = "10.0, 8.0, 4.0, 4.0, 3.0, 1.0, 2.0"
 
 _SELECT = f"""
 SELECT f.id, f.path, f.name, f.ext, f.duration, f.sample_rate, f.bit_depth, f.channels, f.missing, f.error,
        m.cat_id, m.category, m.subcategory, m.fx_name, m.description, m.keywords, m.creator,
-       s.id AS source_id, s.name AS library, {LICENSE_SQL} AS commercial_use, m.user_edited,
+       s.id AS source_id, s.name AS library, m.user_edited,
        (SELECT group_concat(u.project, ', ') FROM usage u WHERE u.file_id = f.id) AS used_in,
        EXISTS (SELECT 1 FROM collection_items ci WHERE ci.file_id = f.id AND ci.collection_id = {FAVORITES_ID}) AS fav,
        EXISTS (SELECT 1 FROM usage u WHERE u.file_id = f.id) AS used,
@@ -52,7 +48,6 @@ def sort_rows(rows: list[dict], sort: str) -> list[dict]:
 class Filters:
     category: str | None = None
     source_id: int | None = None
-    commercial_only: bool = False
     min_duration: float | None = None
     max_duration: float | None = None
     channels: int | None = None
@@ -79,8 +74,6 @@ class Filters:
             where.append("m.category = ?"); args.append(self.category)
         if self.source_id is not None:
             where.append("f.source_id = ?"); args.append(self.source_id)
-        if self.commercial_only:
-            where.append(f"{LICENSE_SQL} = 1")
         if self.min_duration is not None:
             where.append("f.duration >= ?"); args.append(self.min_duration)
         if self.max_duration is not None:
@@ -253,8 +246,7 @@ def facets(conn: sqlite3.Connection) -> dict:
         f"""SELECT m.category AS name, count(*) AS n FROM files f JOIN metadata m ON m.file_id = f.id
             WHERE {live} AND m.category IS NOT NULL GROUP BY m.category ORDER BY m.category""").fetchall()
     libs = conn.execute(
-        f"""SELECT s.id, s.name, s.vendor, s.license_type, s.commercial_use, s.access_ends, s.notes,
-                   (s.commercial_use = 1 AND {LICENSE_SQL} = 0) AS expired,
+        f"""SELECT s.id, s.name, s.notes,
                    (SELECT count(*) FROM files f WHERE f.source_id = s.id AND {live}) AS n
             FROM sources s ORDER BY s.name COLLATE NOCASE""").fetchall()
     rates = conn.execute(

@@ -48,7 +48,6 @@
           <option value="shortest">Shortest first</option>
           <option value="longest">Longest first</option>
         </select>
-        <label class="check" title="Only libraries marked as cleared for commercial use"><input id="f-commercial" type="checkbox" /> Cleared only</label>
         <span class="spacer"></span>
         <span id="scan-status" title="Background work on the library. Sorting by level, pitch and so on covers the sounds measured so far."></span>
         <button id="btn-suggest" title="Review suggested categories and descriptions for files that came without them" hidden></button>
@@ -96,6 +95,7 @@
         <input id="chat-search" type="text" placeholder="Search past chats" autocomplete="off" spellcheck="false" />
         <div id="chat-list"></div>
       </div>
+      <div id="chat-signin" hidden><span>Claude is not signed in on this Mac.</span><button id="chat-signin-btn" class="primary">Sign in to Claude</button></div>
       <form id="chat-form">
         <textarea id="chat-input" rows="3" placeholder="Describe the sound you need. Enter to send."></textarea>
         <button id="chat-send" class="primary" type="submit">Send</button>
@@ -128,19 +128,14 @@
     <div id="menu" hidden></div>
     <div id="toast" hidden></div>
     <dialog id="libraries">
-      <div class="dlg-head"><h2>Libraries and licenses</h2><button id="lib-close" class="ghost">Close</button></div>
-      <p class="hint">One row per library folder. “Cleared only” search and the spotting pipeline use the Commercial use column; libraries start as not confirmed.</p>
-      <label class="check"><input id="lib-vendor" type="checkbox" /> Apply license changes to every library from the same vendor</label>
+      <div class="dlg-head"><h2>Libraries</h2><button id="lib-close" class="ghost">Close</button></div>
+      <p class="hint">One row per library folder.</p>
       <div id="lib-table"></div>
       <div class="lib-add">
         <input id="lib-path" type="text" placeholder="/path/to/a/library/folder" spellcheck="false" />
         <button id="lib-add">Add folder</button>
         <button id="lib-scan">Scan for new files</button>
-      </div>
-      <div class="lib-add">
-        <span class="hint" style="margin:0;align-self:center">License audit of sounds marked as used:</span>
-        <select id="audit-project"></select>
-        <button id="audit-export">Export CSV</button>
+        <button id="lib-embed" title="Listen to every sound so it can be found by a description of how it sounds, matched to other sounds, and sorted by level, pitch and brightness. Runs in the background and can be stopped and continued. The first time, a model of about 800 MB is downloaded.">Build sound matching</button>
       </div>
     </dialog>
     <dialog id="suggest">

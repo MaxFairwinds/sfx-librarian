@@ -71,18 +71,18 @@ def _on_disk(row) -> str:
 
 # --- search -------------------------------------------------------------------
 
-def _filters(category, source_id, commercial_only, min_duration, max_duration, channels, sample_rate,
+def _filters(category, source_id, min_duration, max_duration, channels, sample_rate,
              collection_id, include_duplicates, sort=None, pitched=None, min_pitch=None, max_pitch=None
              ) -> searchmod.Filters:
     if sort and sort not in searchmod.SORTS:
         raise HTTPException(400, f"sort must be one of: {', '.join(searchmod.SORTS)}")
-    return searchmod.Filters(category, source_id, commercial_only, min_duration, max_duration, channels, sample_rate,
+    return searchmod.Filters(category, source_id, min_duration, max_duration, channels, sample_rate,
                              collection_id, include_duplicates, sort or None, pitched, min_pitch, max_pitch)
 
 
 @app.get("/search")
 def search(q: str = "", mode: str = "auto", category: str | None = None, source_id: int | None = None,
-           commercial_only: bool = False, min_duration: float | None = None, max_duration: float | None = None,
+           min_duration: float | None = None, max_duration: float | None = None,
            channels: int | None = None, sample_rate: int | None = None, collection_id: int | None = None,
            include_duplicates: bool = False, limit: int = 100, offset: int = 0, meaning: str | None = None,
            sort: str | None = None, pitched: bool | None = None, min_pitch: float | None = None,
@@ -92,7 +92,7 @@ def search(q: str = "", mode: str = "auto", category: str | None = None, source_
     mode: auto (keywords + meaning when embeddings exist), keyword, or semantic (meaning only).
     meaning: optional sentence describing the sound; matched by CLAP in place of q, which then only supplies
     the keywords. Used by the spotting script, which has both a few keywords and a description per cue."""
-    f = _filters(category, source_id, commercial_only, min_duration, max_duration, channels, sample_rate,
+    f = _filters(category, source_id, min_duration, max_duration, channels, sample_rate,
                  collection_id, include_duplicates, sort, pitched, min_pitch, max_pitch)
     limit, offset = max(1, min(limit, 500)), max(0, offset)
     with conn() as c:
@@ -109,23 +109,22 @@ def search(q: str = "", mode: str = "auto", category: str | None = None, source_
 
 
 @app.get("/similar")
-def similar(file_id: int, category: str | None = None, source_id: int | None = None, commercial_only: bool = False,
+def similar(file_id: int, category: str | None = None, source_id: int | None = None,
             min_duration: float | None = None, max_duration: float | None = None, channels: int | None = None,
             sample_rate: int | None = None, limit: int = 100):
     """Sounds that sound like this one (CLAP audio-to-audio)."""
-    f = _filters(category, source_id, commercial_only, min_duration, max_duration, channels, sample_rate, None, False)
+    f = _filters(category, source_id, min_duration, max_duration, channels, sample_rate, None, False)
     with conn() as c:
         _file(c, file_id)
         vindex.refresh(c, force=True)
         qvec = vindex.vector(file_id)
         if qvec is None:
-            raise HTTPException(409, "This sound has no embedding yet. Run `sfx embed` to build them.")
+            raise HTTPException(409, "This sound has not been listened to yet. Build sound matching in the Libraries dialog.")
         return searchmod.by_vector(c, qvec, f, max(1, min(limit, 500)), vindex, exclude=file_id, audio_query=True)
 
 
 class FileQuery(BaseModel):
     path: str
-    commercial_only: bool = False
     limit: int = 100
 
 
@@ -139,12 +138,12 @@ def similar_file(r: FileQuery):
     with conn() as c:
         if not _semantic(c):
             raise HTTPException(409, "The sound-matching model is still loading; try again in a moment."
-                                if qmodel.loading else "No embeddings yet. Run `sfx embed` to build them.")
+                                if qmodel.loading else "Sound matching has not been built yet. Build it in the Libraries dialog.")
         try:
             qvec = qmodel.audio(audio.readable(path), None, None)
         except Exception as e:   # not audio, or a format neither libsndfile nor ffmpeg can read
             raise HTTPException(400, f"Could not read {os.path.basename(path)} as audio: {str(e)[:200]}")
-        return searchmod.by_vector(c, qvec, searchmod.Filters(commercial_only=r.commercial_only),
+        return searchmod.by_vector(c, qvec, searchmod.Filters(),
                                    max(1, min(r.limit, 500)), vindex, audio_query=True)
 
 
@@ -187,8 +186,7 @@ def file_detail(file_id: int):
     with conn() as c:
         row = c.execute(
             f"""SELECT f.*, m.cat_id, m.category, m.subcategory, m.fx_name, m.description, m.keywords, m.creator,
-                      m.user_edited, m.library AS embedded_library, s.name AS library, s.vendor, s.license_type,
-                      s.access_ends, {searchmod.LICENSE_SQL} AS commercial_use
+                      m.user_edited, m.library AS embedded_library, s.name AS library
                FROM files f LEFT JOIN metadata m ON m.file_id = f.id LEFT JOIN sources s ON s.id = f.source_id
                WHERE f.id = ?""", (file_id,)).fetchone()
         if not row:
@@ -356,14 +354,9 @@ def collection_remove(collection_id: int, file_id: int):
     return {"ok": True}
 
 
-# --- sources / licenses -----------------------------------------------------------
+# --- sources ----------------------------------------------------------------------
 
 class SourcePatch(BaseModel):
-    apply_to_vendor: bool = False   # also apply this change to every library with the same vendor
-    vendor: str | None = None
-    license_type: str | None = None
-    commercial_use: bool | None = None
-    access_ends: str | None = None
     notes: str | None = None
 
 
@@ -376,23 +369,18 @@ def sources():
 @app.patch("/sources/{source_id}")
 def patch_source(source_id: int, body: SourcePatch):
     fields = body.model_dump(exclude_unset=True)
-    spread = fields.pop("apply_to_vendor", False)
     with conn() as c:
-        row = c.execute("SELECT vendor FROM sources WHERE id = ?", (source_id,)).fetchone()
-        if not row:
+        if not c.execute("SELECT 1 FROM sources WHERE id = ?", (source_id,)).fetchone():
             raise HTTPException(404, "no such source")
-        ids = [source_id]
-        if spread and row["vendor"] and "vendor" not in fields:
-            ids = [r[0] for r in c.execute("SELECT id FROM sources WHERE vendor = ?", (row["vendor"],))]
         for k, v in fields.items():
             if isinstance(v, str) and not v.strip():
                 v = None
-            c.executemany(f"UPDATE sources SET {k} = ? WHERE id = ?", [(v, i) for i in ids])  # k is a model field name
+            c.execute(f"UPDATE sources SET {k} = ? WHERE id = ?", (v, source_id))  # k is a model field name
         c.commit()
-    return {"ok": True, "updated": len(ids)}
+    return {"ok": True, "updated": 1}
 
 
-# --- curate: metadata, write-back, usage, audit ---------------------------------------
+# --- curate: metadata, write-back, usage ----------------------------------------------
 
 class MetadataPatch(BaseModel):
     ids: list[int]
@@ -431,31 +419,12 @@ class Usage(BaseModel):
 
 @app.post("/usage")
 def set_usage(body: Usage):
-    """Record (or remove the record) that sounds were used in a project, for license audits."""
+    """Record (or remove the record) that sounds were used in a project."""
     with conn() as c:
         try:
             return {"changed": curate.mark_used(c, body.ids, body.project, body.used)}
         except ValueError as e:
             raise HTTPException(400, str(e))
-
-
-@app.get("/audit")
-def audit(project: str | None = None):
-    with conn() as c:
-        return {"rows": curate.audit(c, project)}
-
-
-class AuditExport(BaseModel):
-    project: str | None = None
-
-
-@app.post("/audit/export")
-def audit_export(body: AuditExport):
-    """Write the audit as a CSV and show it in Finder."""
-    with conn() as c:
-        path = curate.export_audit(c, body.project)
-    subprocess.Popen(["open", "-R", path])
-    return {"path": path}
 
 
 # --- scan / status ------------------------------------------------------------------
@@ -483,6 +452,35 @@ def start_scan():
     return _scan
 
 
+_embed = {"running": False, "phase": None, "done": 0, "total": 0, "error": None}
+_embed_stop = threading.Event()
+
+
+def _run_embed():
+    try:
+        vectors.embed_all(progress=_embed.update, stop=_embed_stop)
+        _embed["error"] = None
+    except Exception as e:  # surfaced through /status
+        _embed["error"] = str(e)[:300]
+    finally:
+        _embed.update(running=False, phase=None)
+
+
+@app.post("/embed")
+def start_embed(stop: bool = False):
+    """Listen to every sound that has not been listened to yet, so it can be found by meaning and sorted by its
+    measured properties (what `sfx embed` does). Runs in the background; `stop=true` ends it after the files in
+    hand, and starting again carries on from there. The first run downloads the model (about 800 MB)."""
+    with _scan_lock:
+        if stop:
+            _embed_stop.set()
+        elif not _embed["running"]:
+            _embed_stop.clear()
+            _embed.update(running=True, phase="starting", done=0, total=0, error=None)
+            threading.Thread(target=_run_embed, daemon=True).start()
+    return _embed
+
+
 @app.get("/status")
 def status():
     with conn() as c:
@@ -496,7 +494,7 @@ def status():
     emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading, error=qmodel.error)
     # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files; 6: saved chats; 7: chat search, /activity;
     # 8: sort and pitch filters, /similar-file, /pick-file, suggestions).
-    return {"api": 8, "files": n, "roots": roots, "scan": _scan, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
+    return {"api": 8, "files": n, "roots": roots, "scan": _scan, "embed": _embed, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
             "embeddings": emb, "features": measured, "suggestions": waiting}
 
 
@@ -538,14 +536,13 @@ def suggestions_reject(body: SuggestionPick):
 class NewRoot(BaseModel):
     path: str
     name: str | None = None
-    vendor: str | None = None
 
 
 @app.post("/roots")
 def add_root(body: NewRoot):
     with conn() as c:
         try:
-            return {"id": ingest.add_root(c, body.path, body.name, body.vendor)}
+            return {"id": ingest.add_root(c, body.path, body.name)}
         except ValueError as e:
             raise HTTPException(400, str(e))
 

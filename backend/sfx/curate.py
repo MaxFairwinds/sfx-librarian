@@ -1,17 +1,12 @@
-"""Milestone 3: metadata editing, write-back into files, usage records and the license audit."""
+"""Metadata editing, write-back into files, and the record of which sounds were used in which project."""
 from __future__ import annotations
 
-import csv
 import os
 import sqlite3
-import time
 
-from . import config, ingest, meta, tagwrite
+from . import ingest, meta, tagwrite
 
 EDITABLE = ("cat_id", "category", "subcategory", "fx_name", "description", "keywords", "creator")
-
-# A license counts as cleared only if it is marked Yes and has not run out.
-from .search import LICENSE_SQL  # noqa: E402  (one definition of "cleared", shared with search)
 
 
 def edit_metadata(conn: sqlite3.Connection, ids: list[int], fields: dict) -> int:
@@ -80,53 +75,3 @@ def mark_used(conn: sqlite3.Connection, ids: list[int], project: str, used: bool
     conn.commit()
     return cur.rowcount
 
-
-def audit(conn: sqlite3.Connection, project: str | None = None) -> list[dict]:
-    """Every recorded use of a sound with its license status, problems first."""
-    rows = conn.execute(
-        f"""SELECT u.project, u.date, f.name, f.path, s.name AS library, s.vendor, s.license_type,
-                   s.commercial_use AS marked, s.access_ends, {LICENSE_SQL} AS cleared
-            FROM usage u JOIN files f ON f.id = u.file_id LEFT JOIN sources s ON s.id = f.source_id
-            WHERE (? IS NULL OR u.project = ?)
-            ORDER BY coalesce(cleared, -1), u.project COLLATE NOCASE, f.name COLLATE NOCASE""",
-        (project, project)).fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
-        if d["cleared"] == 1:
-            d["status"] = "cleared"
-        elif d["marked"] == 1:
-            d["status"] = f"license ended {d['access_ends']}"
-        elif d["marked"] == 0:
-            d["status"] = "not licensed for commercial use"
-        else:
-            d["status"] = "license not confirmed"
-        del d["marked"], d["cleared"]
-        out.append(d)
-    return out
-
-
-def export_audit(conn: sqlite3.Connection, project: str | None = None) -> str:
-    rows = audit(conn, project)
-    safe = "".join(c if c.isalnum() or c in " -_" else "-" for c in (project or "all projects")).strip()
-    out = config.HOME / "exports" / f"License audit - {safe} - {time.strftime('%Y-%m-%d')}.csv"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    cols = ["status", "project", "date", "name", "library", "vendor", "license_type", "access_ends", "path"]
-    with open(out, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=cols)
-        w.writeheader()
-        w.writerows({c: r[c] for c in cols} for r in rows)
-    return str(out)
-
-
-_VENDORS = (("boom", "BOOM Library"), ("b00m", "BOOM Library"), ("pro sound effects", "Pro Sound Effects"),
-            ("pro.sound.effects", "Pro Sound Effects"), ("sound ideas", "Sound Ideas"),
-            ("hollywood edge", "The Hollywood Edge"))
-
-
-def guess_vendor(folder_name: str) -> str | None:
-    low = folder_name.lower()
-    for needle, vendor in _VENDORS:
-        if needle in low:
-            return vendor
-    return None

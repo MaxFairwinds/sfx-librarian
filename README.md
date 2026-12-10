@@ -1,6 +1,17 @@
 # SFX Library Manager
 
-Local Mac app that indexes SFX libraries, searches them, previews with a waveform, and drags files into Logic. Built from the build outline of Dec 3, 2026; All four milestones are built: find and drag, search by meaning, curate, and spot.
+Local Mac app that indexes your sound effects libraries, searches them by words and by meaning, previews with a waveform, and drags files into your DAW. A built-in Claude assistant finds sounds from a description and can spot a video: it lists what the picture needs and builds a [SoundCraft](https://github.com/storytold/soundcraft) session with library candidates on every cue.
+
+## Download and install
+
+1. Download `SFX-Library-<version>.dmg` from the Releases page, open it, and drag SFX Library to Applications. One download runs on Apple silicon and Intel Macs.
+2. If macOS refuses to open it on a double-click (a build that was not notarized): on macOS 14 and earlier, right-click the app and choose Open. On macOS 15 and later, try to open it, then go to System Settings › Privacy & Security and click Open Anyway.
+3. The first launch downloads the search engine (Python and its packages, about 1.5 GB) into `~/Library/Application Support/SFX Library`. It takes a few minutes, needs an internet connection, and happens once. The index and the assistant's chats are kept in the same folder; deleting that folder resets the app.
+4. Click Libraries, paste the path of a folder of sound effects, click Add folder, then Scan for new files. Keyword search works as soon as the scan finishes.
+5. In the same dialog, click Build sound matching to make sounds findable by a description of how they sound. It runs in the background (hours for a large library), can be stopped and continued, and downloads a model of about 800 MB the first time.
+6. Click Assistant, then Sign in to Claude (see [Assistant](#assistant)).
+
+The rest of this page is for working from the source.
 
 ## Layout
 
@@ -13,7 +24,7 @@ Local Mac app that indexes SFX libraries, searches them, previews with a wavefor
 ```sh
 cd backend
 uv run sfx discover ~/Desktop        # list folders that contain audio
-uv run sfx add "/path/to/Library A" "/path/to/Library B"   # one license row per folder
+uv run sfx add "/path/to/Library A" "/path/to/Library B"   # one library per folder
 uv run sfx scan                      # index new and changed files; safe to interrupt and re-run
 uv run sfx stats
 uv run sfx search gravel footsteps slow
@@ -22,7 +33,7 @@ uv run sfx serve                     # API + UI at http://127.0.0.1:47810
 
 Folders can also be added and scanned from the Libraries dialog in the UI.
 
-## Mac app (needed for dragging into Logic)
+## Mac app (needed for dragging into a DAW)
 
 Requires Rust. It is installed in `~/.cargo/bin`; add that to `PATH` if `cargo` is not found.
 
@@ -41,6 +52,15 @@ Version pins, do not bump one without the others: the drag plugin keeps the `tau
 
 The app starts the backend from `backend/.venv` in this checkout and stops it on quit. Set `SFX_BACKEND_DIR` if the checkout moves.
 
+## Building the download
+
+```sh
+cd app
+sh dist.sh             # release/SFX-Library-<version>.dmg
+```
+
+This builds the shell for both processor types and puts the backend's source and the `uv` program inside the app, which then installs its own Python environment on first launch (see [Download and install](#download-and-install)). It needs Rust, Node.js and an internet connection. When the keychain holds a Developer ID Application certificate and a notarization login (the script's comments say how to store one), the image is signed and notarized, and opens on a double-click. Otherwise it is signed ad hoc and downloaders get the Open Anyway step.
+
 ## Setting up on a second Mac
 
 1. Install the tools: [uv](https://docs.astral.sh/uv/), Node.js, Rust (`https://rustup.rs`) and the Xcode command line tools (`xcode-select --install`).
@@ -52,7 +72,7 @@ The app starts the backend from `backend/.venv` in this checkout and stops it on
    ```
 
    Build the app on each Mac: a build only runs on the processor type it was built on, and it looks for the backend in the clone it was built from.
-3. The index is not in the repository. Either start fresh (`sfx add`, `sfx scan`), or copy `data/index.db` from the other Mac to keep favorites, collections and license settings, then point it at this Mac's copy of the libraries:
+3. The index is not in the repository. Either start fresh (`sfx add`, `sfx scan`), or copy `data/index.db` from the other Mac to keep favorites and collections, then point it at this Mac's copy of the libraries:
 
    ```sh
    cd backend
@@ -105,14 +125,9 @@ Ask it to spot a video ("spot my cut", or paste the file's path) and it runs the
 
 The app notes which sounds you listen to for a couple of seconds and which you drag into another program (also in `chats.db`), and Claude can look that up, so "more like the ones I used last week" works and it can tell which of its picks you went with.
 
-It runs through the Claude Agent SDK on your own Claude subscription, using the Claude Code sign-in on this Mac, and counts against that plan's usage limits. On a Mac where Claude Code has never been signed in, do it once:
+It runs through the Claude Agent SDK on your own Claude subscription and counts against that plan's usage limits. If Claude is not signed in on this Mac, the assistant panel shows a Sign in to Claude button: it opens a Terminal window running Claude Code's own sign-in, which opens your browser. The app never sees your password; the sign-in is kept by Claude Code, and a Mac where Claude Code is already signed in needs no sign-in at all. From a checkout, `uv run sfx assistant-login` in `backend/` does the same.
 
-```sh
-cd backend
-uv run sfx assistant-login
-```
-
-The model is Claude Haiku 5.5; set `SFX_ASSISTANT_MODEL` (for example `claude-sonnet-5-5`) to change it. If `ANTHROPIC_API_KEY` is set in the environment the backend starts in, Claude uses that key and bills it instead of the subscription. This sign-in is for your own use of the app; a copy given to someone else needs their own sign-in or an API key.
+The model is Claude Haiku 5.5; set `SFX_ASSISTANT_MODEL` (for example `claude-sonnet-5-5`) to change it. If `ANTHROPIC_API_KEY` is set in the environment the backend starts in, Claude uses that key and bills it instead of the subscription.
 
 ## Curating
 
@@ -125,8 +140,7 @@ The model is Claude Haiku 5.5; set `SFX_ASSISTANT_MODEL` (for example `claude-so
   ```
 
   WAV files get the details in iXML (`USER` block, the layout UCS tools read) and the broadcast description; FLAC files get tags. A WAV is rewritten beside the original, its audio is compared byte-for-byte, and only then does it replace the original. Files that cannot be handled safely (RF64, malformed chunks or iXML) are skipped and left untouched. Fields are added or updated, never removed.
-- **Licenses:** set license type, commercial use and an access end date per library in the Libraries dialog; one change can be applied to every library from the same vendor. A library whose access end date has passed stops counting as cleared.
-- **Usage and audit:** collections double as projects. Dropping a sound into Logic while a project collection is open records the use; so does "Mark as used in…" in the right-click menu, or "Mark all its sounds as used" on the collection. `uv run sfx audit [--project NAME] [--csv]`, or Export CSV in the Libraries dialog, lists every recorded use with its license status, problems first.
+- **Usage:** collections double as projects. Dropping a sound into your DAW while a project collection is open records that it was used there; so does "Mark as used in…" in the right-click menu, or "Mark all its sounds as used" on the collection. Used sounds show the project in their details and rank slightly higher in search.
 
 ## Spotting (video to cue sheet)
 
@@ -142,13 +156,10 @@ What it does, in order:
 3. **Sync hints:** finds abrupt sounds in the video's own audio track and lists the ones that fall inside each effect or foley cue, as likely moments for footsteps and impacts.
 4. **Search:** each cue is searched through the local API, keywords by words and the description by meaning, the same search the app runs. Ambiences prefer recordings long enough to cover the cue.
 5. **Output**, in `data/spotting/<video name>/` (or `--out`):
-   - `cue_sheet.csv` and `cue_sheet.json`: every cue with its top candidates (5 by default, `--candidates N`), their library and license status.
+   - `cue_sheet.csv` and `cue_sheet.json`: every cue with its top candidates (5 by default, `--candidates N`), and the library each comes from.
    - `markers.mid`: one marker per cue as a MIDI file at 120 bpm. Import it into a Logic project set to 120 bpm, with the project start at the video's first frame. `markers.txt` has the same list as timecode and name.
    - `candidates/`: a copy of each candidate named by the cue's timecode, e.g. `01-00-03-00 C002-1 Door Slam.wav`. Long recordings are cut to an excerpt around the part that matched.
-   - `spotting.rpp`: a REAPER project. Open it in REAPER: the video is on the first track, with tracks for ambiences, effects and foley below it and a marker per cue. Each cue is one item at its start time holding all its candidates as takes, the top candidate active; select the item and press `T` to step through the alternates. Ambience items run the length of the cue; effect and foley items show up to 10 seconds of the sound, and dragging the item's edge reveals the rest. The ruler shows the video's timecode. The project refers to the files in `candidates/` by relative path, so move the output folder as a whole. With `--no-files` it refers to the library files directly.
-   - `soundcraft/spotting.scraft`: a SoundCraft session with the same layout, written when `soundcraft-cli` is installed (on `PATH`, or its path in `SFX_SOUNDCRAFT_CLI`). The video is on the first track with a marker per cue; each cue's top candidate is on the track's main playlist and the alternates are on the playlists `Alt 2`, `Alt 3`, …, so switch the track's playlist to audition them. SoundCraft keeps its own copies of the sounds in `soundcraft/Audio Files/`. To build the session again from an edited `cue_sheet.json`, run `uv run sfx soundcraft <folder>`; with `--port N` it is built in a running SoundCraft started as `soundcraft --control N` instead, and only when that app's session has no tracks.
-
-Every library is searched, and each candidate is labelled with its license status. `--cleared-only` limits candidates to libraries confirmed for commercial use.
+   - `soundcraft/spotting.scraft`: a SoundCraft session, written when `soundcraft-cli` is installed (on `PATH`, or its path in `SFX_SOUNDCRAFT_CLI`). The video is on the first track with a marker per cue, and tracks for ambiences, effects and foley below it; cues of one kind that overlap go on separate tracks. Ambience clips run the length of the cue; effect and foley clips show up to 10 seconds of the sound. each cue's top candidate is on the track's main playlist and the alternates are on the playlists `Alt 2`, `Alt 3`, …, so switch the track's playlist to audition them. SoundCraft keeps its own copies of the sounds in `soundcraft/Audio Files/`. To build the session again from an edited `cue_sheet.json`, run `uv run sfx soundcraft <folder>`; with `--port N` it is built in a running SoundCraft started as `soundcraft --control N` instead, and only when that app's session has no tracks.
 
 The steps save their results, so a run that stops can be started again with the same command. The cues are in `cues.json` in the output folder: edit them and run again to search the edited list without describing the video again (`--redo` starts over). To skip the describe step entirely, write the cues yourself and pass `--cues FILE`:
 
@@ -165,11 +176,14 @@ The steps save their results, so a run that stops can be started again with the 
 
 ## API
 
-`GET /search` (`meaning=` matches a description by sound while `q` supplies the keywords; `sort=`, `pitched=`, `min_pitch=`, `max_pitch=` use the measured properties), `POST /similar-file`, `POST /pick-file`, `GET /suggestions`, `POST /suggestions/apply|undo|reject`, `GET /similar`, `GET /file/{id}`, `GET /file/{id}/audio`, `GET /file/{id}/peaks`, `GET /file/{id}/drag`, `POST /export-region`, `GET|POST /collections`, `PUT|DELETE /collections/{id}/files/{file_id}`, `PATCH /metadata`, `POST /write-back`, `POST /usage`, `GET /audit`, `POST /audit/export`, `PATCH /collections/{id}`, `POST /collections/{id}/mark-used`, `GET /sources`, `PATCH /sources/{id}`, `POST /roots`, `POST /scan`, `GET /status`. Interactive docs at `/api-docs`.
+`GET /search` (`meaning=` matches a description by sound while `q` supplies the keywords; `sort=`, `pitched=`, `min_pitch=`, `max_pitch=` use the measured properties), `POST /similar-file`, `POST /pick-file`, `GET /suggestions`, `POST /suggestions/apply|undo|reject`, `GET /similar`, `GET /file/{id}`, `GET /file/{id}/audio`, `GET /file/{id}/peaks`, `GET /file/{id}/drag`, `POST /export-region`, `GET|POST /collections`, `PUT|DELETE /collections/{id}/files/{file_id}`, `PATCH /metadata`, `POST /write-back`, `POST /usage`, `PATCH /collections/{id}`, `POST /collections/{id}/mark-used`, `GET /sources`, `PATCH /sources/{id}`, `POST /roots`, `POST /scan`, `GET /status`. Interactive docs at `/api-docs`.
 
 ## Notes
 
-- Every library counts as cleared for commercial use, including ones added later; this is set when a library is added and again each time the index is opened. Only a library set to No in the Libraries dialog, or one with a passed access end date, is treated otherwise.
 - The identity hash used for duplicates and moved files is the file size plus the first 256 KB, not the whole file.
 - ffmpeg is needed for spotting only; a copy comes with the `imageio-ffmpeg` package, and one on `PATH` is used in preference.
 - UCS CatIDs in filenames are recognised by their category prefix; subcategory names come from embedded metadata when present.
+
+## License
+
+MIT; see [LICENSE](LICENSE).

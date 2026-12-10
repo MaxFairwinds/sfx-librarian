@@ -44,7 +44,7 @@ export function initChat(hooks: ChatHooks) {
     panel.hidden = !open;
     toggle.classList.toggle("on", open);
     localStorage.setItem("chat-open", open ? "1" : "");
-    if (open) input.focus();
+    if (open) { input.focus(); void checkAccount(); }
   };
   const add = (cls: string, html = "") => {
     const el = document.createElement("div");
@@ -156,7 +156,7 @@ export function initChat(hooks: ChatHooks) {
         reply.insertBefore(chip({ ids: ev.ids, title: ev.title }), status);
         hooks.show(ev.ids, ev.title);
       } else if (ev.type === "refresh") hooks.refresh();
-      else if (ev.type === "error") fail(ev.message);
+      else if (ev.type === "error") { fail(ev.message); void checkAccount(); }
       if (pinned) log.scrollTop = log.scrollHeight;
     };
     try {
@@ -181,6 +181,33 @@ export function initChat(hooks: ChatHooks) {
     setBusy(false);
     input.focus();
   }
+
+  // ---- sign-in: shown when Claude has no account or key to use on this Mac
+  const signin = $("chat-signin"), signinBtn = $<HTMLButtonElement>("chat-signin-btn"), signinText = signin.querySelector("span")!;
+  const signedIn = async () => {
+    try { return !!(await (await fetch(`${API}/assistant/account`)).json()).signed_in; } catch { return true; } // backend not up yet: say nothing
+  };
+  let waiting = 0;
+  async function checkAccount() {
+    if (waiting) return;
+    signin.hidden = await signedIn();
+  }
+  signinBtn.addEventListener("click", async () => {
+    const r = await post("/assistant/sign-in").catch(() => null);
+    if (!r?.ok) { signinText.textContent = "Could not start the sign-in."; return; }
+    signinText.textContent = "Finish signing in in your browser…";
+    signinBtn.hidden = true;
+    const mine = ++waiting;
+    for (let i = 0; i < 200 && mine === waiting; i++) {   // about ten minutes
+      await new Promise((res) => setTimeout(res, 3000));
+      if (await signedIn()) break;
+    }
+    if (mine !== waiting) return;
+    waiting = 0;
+    signinText.textContent = "Claude is not signed in on this Mac.";
+    signinBtn.hidden = false;
+    void checkAccount();
+  });
 
   const submit = () => {
     if (busy) { void post("/chat/stop"); return; }
