@@ -7,7 +7,7 @@ Local Mac app that indexes your sound effects libraries, searches them by words 
 1. Download `SFX-Library-<version>.dmg` from the Releases page, open it, and drag SFX Library to Applications. One download runs on Apple silicon and Intel Macs.
 2. If macOS refuses to open it on a double-click (a build that was not notarized): on macOS 14 and earlier, right-click the app and choose Open. On macOS 15 and later, try to open it, then go to System Settings › Privacy & Security and click Open Anyway.
 3. The first launch downloads the search engine (Python and its packages, about 1.5 GB) into `~/Library/Application Support/SFX Library`. It takes a few minutes, needs an internet connection, and happens once. The index and the assistant's chats are kept in the same folder; deleting that folder resets the app.
-4. Click Libraries, paste the path of a folder of sound effects, click Add folder, then Scan for new files. Keyword search works as soon as the scan finishes.
+4. Click Libraries (bottom right), then Add a library folder… and pick a folder of sound effects. It is scanned straight away, and keyword search works as soon as the scan finishes. After adding files to a folder later, click Scan for new files.
 5. In the same dialog, click Build sound matching to make sounds findable by a description of how they sound. It runs in the background (hours for a large library), can be stopped and continued, and downloads a model of about 800 MB the first time.
 6. Click Assistant, then Sign in to Claude (see [Assistant](#assistant)).
 

@@ -678,6 +678,18 @@ $("lib-add").addEventListener("click", async () => {
   if (!input.value.trim()) return;
   try { await api.addRoot(input.value.trim()); input.value = ""; await refreshFacets(); toast("Folder added. Scan to index it."); } catch (e) { toast((e as Error).message); }
 });
+$("lib-choose").addEventListener("click", async () => {
+  try {
+    const { path } = await api.pickFile("folder");
+    if (!path) return;
+    await api.addRoot(path);
+    await refreshFacets();
+    await api.scan();
+    scanWasRunning = true;
+    toast("Library added; scanning it now");
+    void pollStatus();
+  } catch (e) { toast((e as Error).message); }
+});
 $("lib-scan").addEventListener("click", async () => { await api.scan(); scanWasRunning = true; void pollStatus(); });
 $("lib-embed").addEventListener("click", async () => {
   try { await api.embed(embedRunning); toast(embedRunning ? "Stopping after the sounds in hand" : "Building sound matching in the background"); void pollStatus(); } catch (e) { toast((e as Error).message); }
