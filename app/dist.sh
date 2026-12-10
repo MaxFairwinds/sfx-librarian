@@ -42,6 +42,14 @@ OUT="release/SFX-Library-$VERSION.dmg"
 # A Developer ID Application certificate in the keychain is used when there is one (SFX_SIGN_IDENTITY names
 # another). Notarizing also needs a login stored once with:
 #   xcrun notarytool store-credentials sfx-notary --apple-id <Apple ID> --team-id <team>
+# SFX_SIGN_KEYCHAIN names a keychain kept for signing, with its password in SFX_SIGN_KEYCHAIN_PASSWORD_FILE: it
+# is unlocked here, so the build can run over SSH, where the login keychain is locked. The notarization login
+# is then looked up in that keychain too (store it with the same command plus `--keychain <that keychain>`).
+KEYCHAIN_ARG=""
+if [ -n "$SFX_SIGN_KEYCHAIN" ]; then
+  security unlock-keychain -p "$(cat "$SFX_SIGN_KEYCHAIN_PASSWORD_FILE")" "$SFX_SIGN_KEYCHAIN"
+  KEYCHAIN_ARG="--keychain $SFX_SIGN_KEYCHAIN"
+fi
 IDENTITY=${SFX_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)}
 PROFILE=${SFX_NOTARY_PROFILE:-sfx-notary}
 
@@ -68,7 +76,7 @@ done
 codesign --force --options runtime --timestamp --sign "$IDENTITY" "$BUILT"
 codesign --verify --deep --strict "$BUILT"
 
-if ! xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null 2>&1; then
+if ! xcrun notarytool history --keychain-profile "$PROFILE" $KEYCHAIN_ARG >/dev/null 2>&1; then
   dmg
   codesign --force --timestamp --sign "$IDENTITY" "$OUT"
   echo "Built $OUT, signed as $IDENTITY but NOT notarized: no notarization login named $PROFILE"
@@ -78,11 +86,11 @@ fi
 
 # Notarize the app and attach the ticket to it, then the same for the disk image that holds it.
 ditto -c -k --keepParent "$BUILT" "$TMP/app.zip"
-xcrun notarytool submit "$TMP/app.zip" --keychain-profile "$PROFILE" --wait
+xcrun notarytool submit "$TMP/app.zip" --keychain-profile "$PROFILE" $KEYCHAIN_ARG --wait
 xcrun stapler staple "$BUILT"
 dmg
 codesign --force --timestamp --sign "$IDENTITY" "$OUT"
-xcrun notarytool submit "$OUT" --keychain-profile "$PROFILE" --wait
+xcrun notarytool submit "$OUT" --keychain-profile "$PROFILE" $KEYCHAIN_ARG --wait
 xcrun stapler staple "$OUT"
 spctl --assess --type open --context context:primary-signature -v "$OUT" || true
 echo "Built $OUT ($(du -h "$OUT" | cut -f1)), signed as $IDENTITY and notarized"
