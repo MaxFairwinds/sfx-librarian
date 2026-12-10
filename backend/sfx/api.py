@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from . import assistant, audio, config, curate, db, features, ingest, suggest, vectors
 from . import search as searchmod
 
-app = FastAPI(title="SFX Library Manager", docs_url="/api-docs")
+app = FastAPI(title="SFX Librarian", docs_url="/api-docs")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["tauri://localhost", "http://tauri.localhost", "http://localhost:1420", "http://127.0.0.1:1420"],

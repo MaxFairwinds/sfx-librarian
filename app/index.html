@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>SFX Library</title>
+    <title>SFX Librarian</title>
     <link rel="icon" href="data:," />
     <link rel="stylesheet" href="/src/style.css" />
   </head>
@@ -50,6 +50,7 @@
         </select>
         <span class="spacer"></span>
         <span id="scan-status" title="Background work on the library. Sorting by level, pitch and so on covers the sounds measured so far."></span>
+        <button id="btn-update" class="primary" title="Download the new version and reopen the app. Your libraries, index and chats stay as they are." hidden></button>
         <button id="btn-suggest" title="Review suggested categories and descriptions for files that came without them" hidden></button>
         <button id="btn-match" title="Choose any audio file on this Mac and list the library sounds that sound like it">Match a file…</button>
         <button id="btn-libraries">Libraries</button>
@@ -127,6 +128,7 @@
 
     <div id="menu" hidden></div>
     <div id="toast" hidden></div>
+    <div id="drop-hint" hidden><div>Drop a <b>folder</b> to add it as a library<br />a <b>sound</b> to find ones like it<br />a <b>video</b> to spot it</div></div>
     <dialog id="libraries">
       <div class="dlg-head"><h2>Libraries</h2><button id="lib-close" class="ghost">Close</button></div>
       <p class="hint">One row per library folder. Your sound files are only read, never moved or changed.</p>
