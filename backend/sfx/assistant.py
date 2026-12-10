@@ -234,12 +234,17 @@ class _Stopped(Exception):
 
 
 def pick_file(kind: str) -> str | None:
-    """Open the Mac's file picker for a video or an audio file. Blocks until the user picks; None if they cancel."""
-    prompt, types = {"video": ("Choose the video to spot", '{"public.movie"}'),
-                     "audio": ("Choose a sound to match", '{"public.audio", "public.movie"}')}[
-        kind if kind in ("video", "audio") else "audio"]
+    """Open the Mac's file picker for a video, an audio file, or a folder of sounds. Blocks until the user picks;
+    None if they cancel."""
+    if kind == "folder":
+        choose = 'choose folder with prompt "Choose a folder of sound effects to add as a library"'
+    else:
+        prompt, types = {"video": ("Choose the video to spot", '{"public.movie"}'),
+                         "audio": ("Choose a sound to match", '{"public.audio", "public.movie"}')}[
+            kind if kind in ("video", "audio") else "audio"]
+        choose = f'choose file with prompt "{prompt}" of type {types}'
     script = ('tell application "System Events"\nactivate\n'
-              f'set f to choose file with prompt "{prompt}" of type {types}\n'
+              f'set f to {choose}\n'
               'end tell\nreturn POSIX path of f')
     try:
         r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=600)

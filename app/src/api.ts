@@ -69,7 +69,7 @@ export const api = {
   /** Library sounds that sound like any audio file on this Mac. */
   similarFile: (path: string) => req<SearchResult>("/similar-file", json("POST", { path, limit: 200 })),
   /** Opens the Mac's file picker; null when cancelled. */
-  pickFile: (kind: "audio" | "video") => req<{ path: string | null }>("/pick-file", json("POST", { kind })),
+  pickFile: (kind: "audio" | "video" | "folder") => req<{ path: string | null }>("/pick-file", json("POST", { kind })),
   suggestions: (basis: string, state: string) =>
     req<{ summary: SuggestionSummary; rows: Suggestion[] }>(`/suggestions?basis=${basis}&state=${state}&limit=300`),
   suggestionsDo: (what: "apply" | "undo" | "reject", body: { ids?: number[]; basis?: string; min_score?: number }) =>
