@@ -245,7 +245,7 @@ def cmd_serve(a):
 
 
 def main():
-    p = argparse.ArgumentParser(prog="sfx", description="SFX Library Manager")
+    p = argparse.ArgumentParser(prog="sfx", description="SFX Librarian")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("discover", help="list subfolders of a folder that contain audio")
     s.add_argument("folder"); s.set_defaults(fn=cmd_discover)

@@ -4,12 +4,12 @@
 set -e
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
-APP="SFX Library.app"
+APP="SFX Librarian.app"
 
 npm run tauri build
 
 if pgrep -qf "/Applications/$APP/"; then
-  osascript -e 'tell application "SFX Library" to quit' || true
+  osascript -e 'tell application "SFX Librarian" to quit' || true
   for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -qf "/Applications/$APP/" || break; sleep 1; done
 fi
 rsync -a --delete "src-tauri/target/release/bundle/macos/$APP/" "/Applications/$APP/"

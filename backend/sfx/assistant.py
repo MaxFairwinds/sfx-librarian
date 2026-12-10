@@ -29,7 +29,7 @@ MAX_SHOWN = 200
 # Chats are kept apart from index.db, so replacing the index (say with one embedded on another Mac) keeps them.
 CHATS_DB = config.HOME / "chats.db"
 
-SYSTEM = """You are the assistant inside SFX Library, a Mac app a sound designer uses to find sound effects in \
+SYSTEM = """You are the assistant inside SFX Librarian, a Mac app a sound designer uses to find sound effects in \
 their own libraries and drag them into their DAW. You help them find the right clips.
 
 How to work:
@@ -694,10 +694,10 @@ def sign_in():
     script = config.CACHE / "Sign in to Claude.command"
     quoted = "'" + cli.replace("'", "'\\''") + "'"
     script.write_text("#!/bin/sh\ncd \"$HOME\"\nclear\n"
-                      "echo 'Signing SFX Library in to Claude. Your browser will open: sign in there with your "
+                      "echo 'Signing SFX Librarian in to Claude. Your browser will open: sign in there with your "
                       "Claude account.'\necho\n"
                       f"{quoted} auth login\n"
-                      "echo\necho 'You can close this window and go back to SFX Library.'\n")
+                      "echo\necho 'You can close this window and go back to SFX Librarian.'\n")
     script.chmod(0o755)
     subprocess.Popen(["open", str(script)])
     return {"ok": True}

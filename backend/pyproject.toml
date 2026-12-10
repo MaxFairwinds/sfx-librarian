@@ -1,7 +1,7 @@
 [project]
 name = "sfx"
 version = "0.1.0"
-description = "SFX Library Manager: index, search and local API"
+description = "SFX Librarian: index, search and local API"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.115",

@@ -1,15 +1,16 @@
-# SFX Library Manager
+# SFX Librarian
 
 Local Mac app that indexes your sound effects libraries, searches them by words and by meaning, previews with a waveform, and drags files into your DAW. A built-in Claude assistant finds sounds from a description and can spot a video: it lists what the picture needs and builds a [SoundCraft](https://github.com/storytold/soundcraft) session with library candidates on every cue.
 
 ## Download and install
 
-1. Download `SFX-Library-<version>.dmg` from the Releases page, open it, and drag SFX Library to Applications. One download runs on Apple silicon and Intel Macs.
+1. Download `SFX-Librarian-<version>.dmg` from the Releases page, open it, and drag SFX Librarian to Applications. One download runs on Apple silicon and Intel Macs.
 2. If macOS refuses to open it on a double-click (a build that was not notarized): on macOS 14 and earlier, right-click the app and choose Open. On macOS 15 and later, try to open it, then go to System Settings › Privacy & Security and click Open Anyway.
-3. The first launch downloads the search engine (Python and its packages, about 1.5 GB) into `~/Library/Application Support/SFX Library`. It takes a few minutes, needs an internet connection, and happens once. The index and the assistant's chats are kept in the same folder; deleting that folder resets the app.
+3. The first launch downloads the search engine (Python and its packages, about 1.5 GB) into `~/Library/Application Support/SFX Librarian`. It takes a few minutes, needs an internet connection, and happens once. The index and the assistant's chats are kept in the same folder; deleting that folder resets the app.
 4. Click Libraries (bottom right), then Add a library folder… and pick a folder of sound effects. It is scanned straight away, and keyword search works as soon as the scan finishes. After adding files to a folder later, click Scan for new files.
 5. In the same dialog, click Build sound matching to make sounds findable by a description of how they sound. It runs in the background (hours for a large library), can be stopped and continued, and downloads a model of about 800 MB the first time.
 6. Click Assistant, then Sign in to Claude (see [Assistant](#assistant)).
+7. When a newer version is released, an Update to… button appears at the top of the window. It downloads the new version, checks that it is signed by the same developer, replaces the app and reopens it. Libraries, the index and chats are not touched.
 
 The rest of this page is for working from the source.
 
@@ -42,8 +43,8 @@ cd app
 npm install
 npm run build          # the backend also serves this build in a browser
 npm run tauri dev      # development window
-npm run tauri build    # SFX Library.app in src-tauri/target/release/bundle/macos
-npm run app            # the same build, then installed over /Applications/SFX Library.app and reopened
+npm run tauri build    # SFX Librarian.app in src-tauri/target/release/bundle/macos
+npm run app            # the same build, then installed over /Applications/SFX Librarian.app and reopened
 ```
 
 The copy in `/Applications` is a separate copy: after changing the UI or the shell, `npm run app` is what updates it.
@@ -56,10 +57,12 @@ The app starts the backend from `backend/.venv` in this checkout and stops it on
 
 ```sh
 cd app
-sh dist.sh             # release/SFX-Library-<version>.dmg
+sh dist.sh             # release/SFX-Librarian-<version>.dmg
 ```
 
 This builds the shell for both processor types and puts the backend's source and the `uv` program inside the app, which then installs its own Python environment on first launch (see [Download and install](#download-and-install)). It needs Rust, Node.js and an internet connection. When the keychain holds a Developer ID Application certificate and a notarization login (the script's comments say how to store one), the image is signed and notarized, and opens on a double-click. Otherwise it is signed ad hoc and downloaders get the Open Anyway step.
+
+To release a version: raise `version` in `app/src-tauri/tauri.conf.json` (and `Cargo.toml`, `package.json`), run `dist.sh`, and publish a GitHub release tagged `v<version>` holding the three files from `release/`: the disk image, `SFX-Librarian-<version>.app.tar.gz` and `latest.json`. Installed apps read `latest.json` from the latest published release and offer the update. The archive is signed with the update key (`~/sfx-signing/updater.key` on the build Mac, or `SFX_UPDATE_KEY`); apps accept only updates signed with it, so a lost key means everyone has to download the next version by hand.
 
 ## Setting up on a second Mac
 
