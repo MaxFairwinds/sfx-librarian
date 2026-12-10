@@ -14,7 +14,7 @@ BATCH = 400
 Progress = Callable[[dict], None]
 
 
-def add_root(conn: sqlite3.Connection, path: str, name: str | None = None, vendor: str | None = None) -> int:
+def add_root(conn: sqlite3.Connection, path: str, name: str | None = None) -> int:
     path = os.path.realpath(os.path.expanduser(path))
     if not os.path.isdir(path):
         raise ValueError(f"not a folder: {path}")
@@ -22,11 +22,7 @@ def add_root(conn: sqlite3.Connection, path: str, name: str | None = None, vendo
     if row:
         return row["id"]
     name = name or os.path.basename(path)
-    if vendor is None:
-        from .curate import guess_vendor
-
-        vendor = guess_vendor(name)
-    conn.execute("INSERT OR IGNORE INTO sources (name, vendor, commercial_use) VALUES (?, ?, 1)", (name, vendor))
+    conn.execute("INSERT OR IGNORE INTO sources (name) VALUES (?)", (name,))
     source_id = conn.execute("SELECT id FROM sources WHERE name = ?", (name,)).fetchone()["id"]
     cur = conn.execute("INSERT INTO roots (path, source_id) VALUES (?, ?)", (path, source_id))
     conn.commit()

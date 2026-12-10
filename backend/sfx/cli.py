@@ -30,7 +30,7 @@ def cmd_discover(a):
 def cmd_add(a):
     conn = db.connect()
     for folder in a.folders:
-        rid = ingest.add_root(conn, folder, name=a.name if len(a.folders) == 1 else None, vendor=a.vendor)
+        rid = ingest.add_root(conn, folder, name=a.name if len(a.folders) == 1 else None)
         print(f"added root {rid}: {os.path.realpath(os.path.expanduser(folder))}")
     conn.close()
     print("Run `sfx scan` to index.")
@@ -95,7 +95,16 @@ def cmd_embed(a):
             sys.stderr.write(f"{p['phase']}… ({p['total']} files to embed)\n")
         sys.stderr.flush()
 
-    t = vectors.embed_all(a.model, a.limit, progress)
+    if a.worklist:
+        n = vectors.worklist(a.worklist, a.root or [], a.under)
+        print(f"{n} files listed in {a.worklist}")
+        return
+    if a.read:
+        from . import features
+        print(", ".join(f"{k} {v}" for k, v in vectors.import_from(a.read).items()))
+        print(", ".join(f"{k} {v}" for k, v in features.import_from(a.read).items()))
+        return
+    t = vectors.embed_to(a.to, a.index, progress) if a.to else vectors.embed_all(a.model, a.limit, progress)
     sys.stderr.write("\n")
     print(", ".join(f"{k} {v}" for k, v in t.items()))
 
@@ -118,23 +127,9 @@ def cmd_write_back(a):
         print("Nothing was changed. Add --apply to write the tags into the files.")
 
 
-def cmd_audit(a):
-    from . import curate
-
-    with db.connect() as conn:
-        if a.csv:
-            print(curate.export_audit(conn, a.project))
-            return
-        rows = curate.audit(conn, a.project)
-    for r in rows:
-        print(f"{r['status']:<34} {r['project']:<20.20} {r['date']}  {r['name'][:60]}  [{r['library']}]")
-    bad = sum(1 for r in rows if r["status"] != "cleared")
-    print(f"{len(rows)} uses recorded, {bad} without a cleared license")
-
-
 def cmd_search(a):
     with db.connect() as conn:
-        res = searchmod.search(conn, " ".join(a.query), searchmod.Filters(commercial_only=a.commercial), a.limit)
+        res = searchmod.search(conn, " ".join(a.query), searchmod.Filters(), a.limit)
     print(f"{res['total']} matches ({res['mode']})")
     for r in res["results"]:
         print(f"{r['id']:>7}  {_fmt_dur(r['duration'])}  {(r['category'] or ''):<14.14}  {r['name'][:70]:<70}  {r['library']}")
@@ -149,10 +144,9 @@ def cmd_stats(a):
         print(f"{n} files, {(dur or 0) / 3600:.1f} hours, {(size or 0) / 1e9:.1f} GB, {dups} duplicates, {errs} unreadable")
         print(f"index: {config.DB_PATH}")
         for r in conn.execute(
-                """SELECT s.name, s.commercial_use, count(f.id) AS n FROM sources s
+                """SELECT s.name, count(f.id) AS n FROM sources s
                    LEFT JOIN files f ON f.source_id = s.id AND f.missing = 0 GROUP BY s.id ORDER BY n DESC"""):
-            lic = {1: "commercial ok", 0: "no commercial use", None: "license not confirmed"}[r["commercial_use"]]
-            print(f"{r['n']:>7}  {r['name']}  ({lic})")
+            print(f"{r['n']:>7}  {r['name']}")
 
 
 def cmd_analyze(a):
@@ -204,10 +198,34 @@ def cmd_spot(a):
     from . import spot
 
     sys.exit(spot.run(a.video, out=a.out, screenplay=a.screenplay, shot_list=a.shot_list, cues_file=a.cues,
-                      candidates=a.candidates, cleared_only=a.cleared_only, start_tc=a.start_tc,
+                      candidates=a.candidates, start_tc=a.start_tc,
                       per_shot=a.frames_per_shot, model=a.model, collection=a.collection,
                       copy_files=not a.no_files, redo=a.redo, shots_only=a.shots_only,
                       describe_with=a.describe_with))
+
+
+def cmd_soundcraft(a):
+    import json
+    from pathlib import Path
+
+    from . import soundcraft
+
+    out = Path(os.path.expanduser(a.folder))
+    sheet = json.loads((out / "cue_sheet.json").read_text())
+    try:
+        if a.port:
+            problems = soundcraft.send(sheet, a.port, log=print)
+            print(f"Built in the SoundCraft on port {a.port}.")
+        else:
+            made = soundcraft.write(sheet, out, log=print)
+            if made is None:
+                sys.exit("soundcraft-cli was not found: put it on PATH or set SFX_SOUNDCRAFT_CLI to its path.")
+            problems = []
+            print(f"Saved {made}")
+    except soundcraft.SoundCraftError as e:
+        sys.exit(str(e))
+    for p in problems:
+        print(f"  skipped: {p}")
 
 
 def cmd_assistant_login(a):
@@ -231,8 +249,8 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("discover", help="list subfolders of a folder that contain audio")
     s.add_argument("folder"); s.set_defaults(fn=cmd_discover)
-    s = sub.add_parser("add", help="add library folders (one source/license row per folder)")
-    s.add_argument("folders", nargs="+"); s.add_argument("--name"); s.add_argument("--vendor"); s.set_defaults(fn=cmd_add)
+    s = sub.add_parser("add", help="add library folders (one library per folder)")
+    s.add_argument("folders", nargs="+"); s.add_argument("--name"); s.set_defaults(fn=cmd_add)
     s = sub.add_parser("roots", help="list library folders and whether they are present on this Mac")
     s.set_defaults(fn=cmd_roots)
     s = sub.add_parser("relocate", help="point library folders at a new location, e.g. on another Mac")
@@ -245,17 +263,22 @@ def main():
     s.add_argument("--limit", type=int, help="embed at most this many files in this run")
     s.add_argument("--model", choices=["clap-general", "clap-unfused"],
                    help="switching model discards the existing embeddings")
+    s.add_argument("--worklist", metavar="FILE", help="write the files of --root libraries that need a vector to "
+                                                      "FILE, for another Mac to embed")
+    s.add_argument("--root", type=int, action="append", help="with --worklist: a library folder id (repeatable)")
+    s.add_argument("--under", help="with --worklist: the folder on the other Mac that holds those library folders")
+    s.add_argument("--to", metavar="FILE", help="on another Mac: embed the files listed in --index and write the "
+                                                "results to FILE")
+    s.add_argument("--index", help="with --to: the worklist (or index) to take the file list from")
+    s.add_argument("--read", metavar="FILE", help="read results written with --to into this Mac's index")
     s.set_defaults(fn=cmd_embed)
     s = sub.add_parser("write-back", help="write edited metadata into the audio files (lists only, unless --apply)")
     s.add_argument("--ids", type=int, nargs="+", help="file ids; default is every file edited in the app")
     s.add_argument("--apply", action="store_true", help="actually modify the files")
     s.set_defaults(fn=cmd_write_back)
-    s = sub.add_parser("audit", help="list recorded uses of sounds with their license status")
-    s.add_argument("--project"); s.add_argument("--csv", action="store_true", help="write a CSV to data/exports")
-    s.set_defaults(fn=cmd_audit)
     s = sub.add_parser("search", help="search from the terminal")
     s.add_argument("query", nargs="+"); s.add_argument("--limit", type=int, default=20)
-    s.add_argument("--commercial", action="store_true"); s.set_defaults(fn=cmd_search)
+    s.set_defaults(fn=cmd_search)
     s = sub.add_parser("stats", help="index totals per library"); s.set_defaults(fn=cmd_stats)
     s = sub.add_parser("analyze", help="measure level, pitch, brightness and attack of every sound; resumable")
     s.add_argument("--limit", type=int, help="measure at most this many files in this run")
@@ -281,8 +304,6 @@ def main():
     s.add_argument("--cues", help="JSON file of cues to search for, instead of describing the video")
     s.add_argument("--out", help="output folder; default data/spotting/<video name>")
     s.add_argument("--candidates", type=int, default=5, help="candidates per cue (default 5)")
-    s.add_argument("--cleared-only", action="store_true",
-                   help="offer only sounds from libraries confirmed for commercial use")
     s.add_argument("--start-tc", help="timecode of the first frame, e.g. 01:00:00:00; default is the video's own, or zero")
     s.add_argument("--frames-per-shot", type=int, default=3)
     s.add_argument("--model", default="claude-opus-5-5", help="vision model that describes the shots")
@@ -294,6 +315,11 @@ def main():
     s.add_argument("--shots-only", action="store_true", help="stop after the shot breakdown; sends nothing anywhere")
     s.add_argument("--redo", action="store_true", help="ignore the shots and cues saved by an earlier run")
     s.set_defaults(fn=cmd_spot)
+    s = sub.add_parser("soundcraft", help="build a spotting folder's cue sheet as a SoundCraft session")
+    s.add_argument("folder", help="a spotting output folder (the one holding cue_sheet.json)")
+    s.add_argument("--port", type=int, help="build it in a running SoundCraft started with --control PORT, "
+                                            "instead of saving soundcraft/spotting.scraft")
+    s.set_defaults(fn=cmd_soundcraft)
     s = sub.add_parser("assistant-login", help="sign the in-app assistant in to your Claude account (once per Mac)")
     s.set_defaults(fn=cmd_assistant_login)
     s = sub.add_parser("serve", help="run the local API (and the UI, once built)")

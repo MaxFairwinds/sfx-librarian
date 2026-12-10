@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import { initChat } from "./chat";
 import { initSuggest } from "./suggest";
@@ -14,7 +15,7 @@ const els = {
   q: $<HTMLInputElement>("q"), count: $("count"), rows: $("rows"), empty: $("empty"),
   category: $<HTMLSelectElement>("f-category"), library: $<HTMLSelectElement>("f-library"),
   duration: $<HTMLSelectElement>("f-duration"), channels: $<HTMLSelectElement>("f-channels"),
-  commercial: $<HTMLInputElement>("f-commercial"), collections: $("collections"), sort: $<HTMLSelectElement>("f-sort"),
+  collections: $("collections"), sort: $<HTMLSelectElement>("f-sort"),
   play: $<HTMLButtonElement>("btn-play"), time: $("time"), loop: $<HTMLInputElement>("c-loop"),
   mono: $<HTMLInputElement>("c-mono"), auto: $<HTMLInputElement>("c-auto"), vol: $<HTMLInputElement>("c-vol"),
   rate: $<HTMLInputElement>("c-rate"), rateLabel: $("rate-label"), 
@@ -52,9 +53,6 @@ function fmtFormat(r: Row): string {
   const sr = r.sample_rate ? `${+(r.sample_rate / 1000).toFixed(1)}k` : "";
   return [sr, r.bit_depth ? `${r.bit_depth}` : "", ch].filter(Boolean).join(" · ");
 }
-const licenseClass = (c: number | null) => (c === 1 ? "ok" : c === 0 ? "no" : "unk");
-const licenseText = (c: number | null) =>
-  c === 1 ? "Cleared for commercial use" : c === 0 ? "Not for commercial use" : "License not confirmed";
 
 let toastTimer = 0;
 function toast(msg: string) {
@@ -69,7 +67,7 @@ function searchParams(offset: number) {
   const [min, max] = els.duration.value ? els.duration.value.split("-") : ["", ""];
   return {
     q: els.q.value.trim() ? els.q.value : "", mode: els.mode.value, category: els.category.value, source_id: els.library.value,
-    commercial_only: els.commercial.checked, min_duration: min, max_duration: max, channels: els.channels.value,
+    min_duration: min, max_duration: max, channels: els.channels.value,
     collection_id: collectionId, include_duplicates: collectionId !== null, limit: PAGE, offset, sort: els.sort.value,
   };
 }
@@ -119,7 +117,7 @@ async function loadMore() {
 }
 
 const hasFilters = () =>
-  !!(els.category.value || els.library.value || els.duration.value || els.channels.value || els.commercial.checked);
+  !!(els.category.value || els.library.value || els.duration.value || els.channels.value);
 
 function showEmpty(msg: string) {
   els.empty.textContent = msg;
@@ -136,7 +134,7 @@ function rowHtml(r: Row, i: number): string {
     <span class="name" title="${esc(r.path)}">${esc(r.name)}</span>
     <span class="desc${descSuggested(r) ? " sug" : ""}" title="${descSuggested(r) ? "Suggested, not from the library's maker: " : ""}${esc(r.description)}">${esc(r.description || r.keywords || "")}</span>
     <span class="cat${r.suggested?.includes("category") ? " sug" : ""}"${r.suggested?.includes("category") ? ' title="Suggested category"' : ""}>${esc(cat)}</span>
-    <span class="lib"><i class="dot ${licenseClass(r.commercial_use)}" title="${licenseText(r.commercial_use)}"></i>${esc(r.library)}</span>
+    <span class="lib">${esc(r.library)}</span>
     <span class="num">${r.error ? "unreadable" : fmtTime(r.duration)}</span>
     <span class="num fmt">${esc(fmtFormat(r))}</span>
   </div>`;
@@ -249,7 +247,7 @@ function renderNow(r: Row) {
     r.cat_id && `<b>${esc(r.cat_id)}</b>`,
     esc([r.category, r.subcategory].filter(Boolean).join(" · ")) + (r.suggested?.includes("category") ? " (suggested)" : ""),
     esc(fmtFormat(r)), fmtTime(r.duration), measured(r) && `<span title="Measured: level of the audible part, pitch if it has one, brightness, attack">${measured(r)}</span>`,
-    `<span class="lic ${licenseClass(r.commercial_use)}">${esc(r.library)} — ${licenseText(r.commercial_use)}</span>`,
+    esc(r.library),
     r.used_in && `<span class="used">Used in ${esc(r.used_in)}</span>`,
   ].filter(Boolean).join("<span class='sep'>|</span>");
 }
@@ -327,7 +325,7 @@ async function dragOut(getPaths: () => Promise<string[]>, rows: Row[]) {
   if (!inTauri) { toast("Dragging files out works in the Mac app, not in the browser."); return; }
   try {
     await startDrag({ item: await getPaths(), icon: dragIcon, mode: "copy" }, (ev) => {
-      // Dropped while a project collection is open: record the use for the license audit.
+      // Dropped while a project collection is open: record that the sound was used in it.
       const project = activeProject();
       if (ev.result !== "Dropped") return;
       api.activity(rows.map((r) => r.id), "dragged");
@@ -365,7 +363,7 @@ function setSimilar(next: typeof similar) {
 }
 
 function moreLikeThis(r: Row) {
-  setSimilar({ label: `Like: ${r.name}`, run: () => api.similar(r.id, els.commercial.checked) });
+  setSimilar({ label: `Like: ${r.name}`, run: () => api.similar(r.id) });
 }
 
 function renderCollections() {
@@ -448,28 +446,20 @@ async function refreshFacets() {
 function renderLibraries() {
   const field = (l: Library, k: keyof Library, type = "text", ph = "") =>
     `<input data-id="${l.id}" data-k="${k}" type="${type}" value="${esc(l[k] ?? "")}" placeholder="${ph}" />`;
-  els.libTable.innerHTML = `<div class="lt head"><span>Library</span><span>Files</span><span>Vendor</span><span>License type</span><span>Commercial use</span><span>Access ends</span><span>Notes</span></div>` +
+  els.libTable.innerHTML = `<div class="lt head"><span>Library</span><span>Files</span><span>Notes</span></div>` +
     facets.libraries.map((l) => `<div class="lt">
       <span title="${esc(l.name)}">${esc(l.name)}</span><span>${l.n.toLocaleString()}</span>
-      ${field(l, "vendor")}${field(l, "license_type", "text", "e.g. perpetual, subscription")}
-      <select data-id="${l.id}" data-k="commercial_use" class="${l.expired ? "no" : licenseClass(l.commercial_use)}" title="${l.expired ? "Access has ended: treated as not cleared" : ""}">
-        <option value=""${l.commercial_use === null ? " selected" : ""}>Not confirmed</option>
-        <option value="1"${l.commercial_use === 1 ? " selected" : ""}>Yes</option>
-        <option value="0"${l.commercial_use === 0 ? " selected" : ""}>No</option>
-      </select>
-      ${field(l, "access_ends", "date")}${field(l, "notes")}</div>`).join("") || `<p class="hint">No libraries yet. Add a folder below.</p>`;
+      ${field(l, "notes")}</div>`).join("") || `<p class="hint">No libraries yet. Add a folder below.</p>`;
 }
 
 els.libTable.addEventListener("change", async (e) => {
   const t = e.target as HTMLInputElement | HTMLSelectElement;
   const k = t.dataset.k;
   if (!k) return;
-  const value = k === "commercial_use" ? (t.value === "" ? null : t.value === "1") : t.value;
-  const spread = $<HTMLInputElement>("lib-vendor").checked && k !== "vendor" && k !== "notes";
-  try { await api.patchSource(+t.dataset.id!, { [k]: value, apply_to_vendor: spread }); await refreshFacets(); void runSearch(); } catch (err) { toast((err as Error).message); }
+  try { await api.patchSource(+t.dataset.id!, { [k]: t.value }); await refreshFacets(); void runSearch(); } catch (err) { toast((err as Error).message); }
 });
 
-let scanWasRunning = false;
+let scanWasRunning = false, embedRunning = false;
 async function pollStatus() {
   try {
     const s = await api.status();
@@ -478,11 +468,16 @@ async function pollStatus() {
     const em = s.embeddings;
     els.mode.hidden = !em.ready;
     const sc = s.scan;
-    if (sc.running) {
+    embedRunning = s.embed.running;
+    $("lib-embed").textContent = embedRunning ? "Stop building sound matching" : "Build sound matching";
+    if (s.embed.running && !sc.running) {
+      els.scanStatus.textContent = s.embed.total ? `Listening to sounds: ${s.embed.done.toLocaleString()} / ${s.embed.total.toLocaleString()}` : "Preparing sound matching (the first time downloads a model)…";
+    } else if (sc.running) {
       const where = sc.root ? sc.root.split("/").pop() : "";
       els.scanStatus.textContent = sc.phase === "indexing" ? `Indexing ${where}: ${sc.done.toLocaleString()} / ${sc.total.toLocaleString()}` : `Scanning ${where}…`;
     } else {
       els.scanStatus.textContent = sc.error ? `Scan failed: ${sc.error}`
+        : s.embed.error ? `Sound matching stopped: ${s.embed.error}`
         : em.error ? `Sound matching unavailable: ${em.error}`
         : em.loading ? "Loading sound-matching model…"
         // A few files can never be read, so "all" is never quite reached: stay quiet from 99% up.
@@ -502,7 +497,7 @@ async function pollStatus() {
 $("btn-match").addEventListener("click", async () => {
   try {
     const { path } = await api.pickFile("audio");
-    if (path) setSimilar({ label: `Like: ${path.split("/").pop()}`, run: () => api.similarFile(path, els.commercial.checked) });
+    if (path) setSimilar({ label: `Like: ${path.split("/").pop()}`, run: () => api.similarFile(path) });
   } catch (e) { toast((e as Error).message); }
 });
 const suggestions = initSuggest({
@@ -532,7 +527,7 @@ els.q.addEventListener("input", () => {
   debounce = window.setTimeout(runSearch, 80);
 });
 els.similarChip.addEventListener("click", () => setSimilar(null));
-for (const el of [els.category, els.library, els.duration, els.channels, els.commercial, els.mode, els.sort]) el.addEventListener("change", () => void runSearch());
+for (const el of [els.category, els.library, els.duration, els.channels, els.mode, els.sort]) el.addEventListener("change", () => void runSearch());
 
 els.rows.addEventListener("click", (e) => {
   const t = e.target as HTMLElement;
@@ -580,7 +575,6 @@ els.collections.addEventListener("contextmenu", (e) => {
     ["Mark all its sounds as used in this project", () => {
       api.markCollectionUsed(id).then((r) => { toast(`${r.changed} sounds newly marked as used in ${r.project}`); void runSearch(); }, fail);
     }],
-    ["Export license audit (CSV)", () => { api.exportAudit(name).then(() => toast("Audit exported; shown in Finder"), fail); }],
     [`Delete collection “${name}”`, async () => {
       try {
         await api.deleteCollection(id);
@@ -676,11 +670,7 @@ els.reveal.addEventListener("click", () => { if (current) void api.reveal(curren
 
 $("btn-libraries").addEventListener("click", () => {
   renderLibraries();
-  fillSelect($<HTMLSelectElement>("audit-project"), "All projects", facets.collections.filter((c) => c.id !== FAVORITES).map((c) => [c.name, c.name]));
   els.libraries.showModal();
-});
-$("audit-export").addEventListener("click", () => {
-  api.exportAudit($<HTMLSelectElement>("audit-project").value || null).then(() => toast("Audit exported; shown in Finder"), (e) => toast(e.message));
 });
 $("lib-close").addEventListener("click", () => els.libraries.close());
 $("lib-add").addEventListener("click", async () => {
@@ -688,7 +678,22 @@ $("lib-add").addEventListener("click", async () => {
   if (!input.value.trim()) return;
   try { await api.addRoot(input.value.trim()); input.value = ""; await refreshFacets(); toast("Folder added. Scan to index it."); } catch (e) { toast((e as Error).message); }
 });
+$("lib-choose").addEventListener("click", async () => {
+  try {
+    const { path } = await api.pickFile("folder");
+    if (!path) return;
+    await api.addRoot(path);
+    await refreshFacets();
+    await api.scan();
+    scanWasRunning = true;
+    toast("Library added; scanning it now");
+    void pollStatus();
+  } catch (e) { toast((e as Error).message); }
+});
 $("lib-scan").addEventListener("click", async () => { await api.scan(); scanWasRunning = true; void pollStatus(); });
+$("lib-embed").addEventListener("click", async () => {
+  try { await api.embed(embedRunning); toast(embedRunning ? "Stopping after the sounds in hand" : "Building sound matching in the background"); void pollStatus(); } catch (e) { toast((e as Error).message); }
+});
 
 document.addEventListener("keydown", (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey || els.libraries.open || els.edit.open) return;
@@ -724,7 +729,11 @@ async function start() {
   requestAnimationFrame(tick);
   // The Mac app starts the backend itself; wait for it to answer.
   for (let i = 0; !(await pollStatus()); i++) {
-    showEmpty(i < 40 ? "Starting the search backend…" : "The search backend is not answering on port 47810. Start it with: uv run sfx serve");
+    // The downloadable app installs its backend on first launch and says so here.
+    const setup = inTauri ? await invoke<string>("setup_state").catch(() => "") : "";
+    showEmpty(setup === "installing" ? "Setting up for first use: downloading the search engine (about 1.5 GB). This takes a few minutes and happens once."
+      : setup.startsWith("failed: ") ? `Setup problem: ${setup.slice(8)}`
+      : i < 40 ? "Starting the search backend…" : "The search backend is not answering on port 47810. Start it with: uv run sfx serve");
     await new Promise((r) => setTimeout(r, 500));
   }
   await refreshFacets();

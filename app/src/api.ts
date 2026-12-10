@@ -7,7 +7,7 @@ export interface Row {
   duration: number | null; sample_rate: number | null; bit_depth: number | null; channels: number | null;
   cat_id: string | null; category: string | null; subcategory: string | null; fx_name: string | null;
   description: string | null; keywords: string | null; creator: string | null;
-  source_id: number | null; library: string | null; commercial_use: number | null;
+  source_id: number | null; library: string | null;
   fav: number; used: number; error: string | null;
   match_start?: number | null; similarity?: number; user_edited?: number | null; used_in?: string | null;
   /** The fields filled in from a suggestion, not by the library's maker, e.g. "category,keywords". */
@@ -28,8 +28,7 @@ export interface SuggestionSummary {
 }
 export interface SearchResult { total: number; mode: "browse" | "all" | "any" | "error" | "hybrid" | "similar"; results: Row[] }
 export interface Library {
-  id: number; name: string; vendor: string | null; license_type: string | null;
-  commercial_use: number | null; access_ends: string | null; notes: string | null; n: number; expired: number | null;
+  id: number; name: string; notes: string | null; n: number;
 }
 export interface Collection { id: number; name: string; n: number }
 export interface Facets {
@@ -41,6 +40,7 @@ export interface Status {
   files: number; roots: { id: number; path: string; source: string }[]; drag_icon: string;
   features: { measured: number; total: number }; suggestions: number;
   scan: { running: boolean; phase: string | null; root: string | null; done: number; total: number; error: string | null };
+  embed: { running: boolean; phase: string | null; done: number; total: number; error: string | null };
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -67,10 +67,9 @@ export const api = {
   dragPath: (id: number) => req<{ path: string }>(`/file/${id}/drag`),
   reveal: (id: number) => req(`/file/${id}/reveal`, json("POST")),
   /** Library sounds that sound like any audio file on this Mac. */
-  similarFile: (path: string, commercial_only: boolean) =>
-    req<SearchResult>("/similar-file", json("POST", { path, commercial_only, limit: 200 })),
+  similarFile: (path: string) => req<SearchResult>("/similar-file", json("POST", { path, limit: 200 })),
   /** Opens the Mac's file picker; null when cancelled. */
-  pickFile: (kind: "audio" | "video") => req<{ path: string | null }>("/pick-file", json("POST", { kind })),
+  pickFile: (kind: "audio" | "video" | "folder") => req<{ path: string | null }>("/pick-file", json("POST", { kind })),
   suggestions: (basis: string, state: string) =>
     req<{ summary: SuggestionSummary; rows: Suggestion[] }>(`/suggestions?basis=${basis}&state=${state}&limit=300`),
   suggestionsDo: (what: "apply" | "undo" | "reject", body: { ids?: number[]; basis?: string; min_score?: number }) =>
@@ -78,8 +77,7 @@ export const api = {
   /** Tell the backend what was done with sounds, for the assistant; failures do not matter. */
   activity: (ids: number[], kind: "played" | "dragged") => void req("/activity", json("POST", { ids, kind })).catch(() => null),
   files: (ids: number[]) => req<SearchResult>(`/files?ids=${ids.join(",")}`),
-  similar: (id: number, commercial_only: boolean) =>
-    req<SearchResult>(`/similar?file_id=${id}&limit=200${commercial_only ? "&commercial_only=true" : ""}`),
+  similar: (id: number) => req<SearchResult>(`/similar?file_id=${id}&limit=200`),
   setInCollection: (collection: number, file: number, on: boolean) =>
     req(`/collections/${collection}/files/${file}`, json(on ? "PUT" : "DELETE")),
   createCollection: (name: string) => req<Collection>("/collections", json("POST", { name })),
@@ -91,8 +89,8 @@ export const api = {
   writeBack: (ids: number[]) =>
     req<{ results: { id: number; name: string; status: string; detail?: string }[] }>("/write-back", json("POST", { ids })),
   setUsage: (ids: number[], project: string, used = true) => req<{ changed: number }>("/usage", json("POST", { ids, project, used })),
-  exportAudit: (project: string | null) => req<{ path: string }>("/audit/export", json("POST", { project })),
   addRoot: (path: string) => req<{ id: number }>("/roots", json("POST", { path })),
   scan: () => req("/scan", json("POST")),
+  embed: (stop = false) => req(`/embed${stop ? "?stop=true" : ""}`, json("POST")),
   audioUrl: (id: number) => `${API}/file/${id}/audio`,
 };

@@ -60,8 +60,6 @@ kbd { background: var(--panel2); border: 1px solid var(--line); border-radius: 3
 .star { color: var(--line); text-align: center; }
 .star:hover { color: var(--muted); }
 .star.on { color: var(--accent); }
-.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; background: var(--unk); }
-.dot.ok { background: var(--ok); } .dot.no { background: var(--no); }
 #empty { position: absolute; inset: 60px 0 auto; text-align: center; color: var(--muted); padding: 0 40px; }
 
 #player { grid-area: player; min-width: 0; background: var(--panel); border-top: 1px solid var(--line); padding: 8px 12px 10px; display: grid; gap: 6px; }
@@ -72,7 +70,6 @@ kbd { background: var(--panel2); border: 1px solid var(--line); border-radius: 3
 #now-meta { color: var(--muted); white-space: nowrap; font-size: 12px; max-width: 68%; overflow: hidden; text-overflow: ellipsis; }
 #now-meta b { color: var(--text); font-weight: 600; }
 .sep { margin: 0 7px; opacity: 0.4; }
-.lic.ok { color: var(--ok); } .lic.no { color: var(--no); }
 #wave-wrap { position: relative; height: 96px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
 #wave { width: 100%; height: 100%; display: block; cursor: pointer; }
 #wave-msg { position: absolute; left: 10px; bottom: 6px; color: var(--no); pointer-events: none; }
@@ -95,11 +92,10 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
 .dlg-head h2 { margin: 0; font-size: 16px; }
 .hint { color: var(--muted); margin: 6px 0 12px; }
 #lib-table { max-height: 56vh; overflow: auto; }
-.lt { display: grid; grid-template-columns: minmax(160px, 2fr) 60px 1fr 1.2fr 130px 140px 1.4fr; gap: 6px; align-items: center; padding: 3px 0; }
+.lt { display: grid; grid-template-columns: minmax(160px, 2fr) 70px 3fr; gap: 6px; align-items: center; padding: 3px 0; }
 .lt.head { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; position: sticky; top: 0; background: var(--panel); }
 .lt > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lt input, .lt select { width: 100%; min-width: 0; }
-.lt select.ok { color: var(--ok); } .lt select.no { color: var(--no); }
 .lib-add { display: flex; gap: 8px; margin-top: 14px; }
 .lib-add input { flex: 1; user-select: text; -webkit-user-select: text; }
 .chip { background: var(--accent); color: #1b1408; border-radius: 5px; padding: 3px 9px; max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -131,6 +127,8 @@ dialog#edit { width: min(640px, 94vw); }
 .msg .status:empty { display: none; }
 .msg .err { color: var(--no); }
 .msg .picks { border-color: var(--accent); color: var(--accent); background: none; text-align: left; white-space: normal; }
+#chat-signin { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 8px; border-top: 1px solid var(--line); color: var(--muted); }
+#chat-signin[hidden] { display: none; }
 #chat-form { display: flex; gap: 6px; align-items: flex-end; padding: 8px; border-top: 1px solid var(--line); }
 #chat-input { flex: 1; min-width: 0; resize: none; background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font: inherit; color: inherit; outline: none; user-select: text; -webkit-user-select: text; }
 #chat-input:focus { border-color: var(--accent); }
