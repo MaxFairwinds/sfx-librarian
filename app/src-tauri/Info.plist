@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
   <key>NSAppleEventsUsageDescription</key>
-  <string>SFX Library uses this to show the file and folder pickers.</string>
+  <string>SFX Librarian uses this to show the file and folder pickers.</string>
 </dict>
 </plist>

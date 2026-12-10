@@ -5,7 +5,7 @@
 //! - built from a checkout (`npm run app`): the checkout's `backend/.venv`, as set up with `uv sync`;
 //! - the downloadable build (`sh dist.sh`): the backend's source and the `uv` program are inside the app.
 //!   On first launch `uv` downloads Python and the backend's packages into
-//!   `~/Library/Application Support/SFX Library`, where the index and chats are kept too.
+//!   `~/Library/Application Support/SFX Librarian`, where the index and chats are kept too.
 
 use std::fs::{self, File};
 use std::net::{SocketAddr, TcpStream};
@@ -16,6 +16,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager, RunEvent};
+use tauri_plugin_updater::UpdaterExt;
 
 /// The backend's port. SFX_PORT moves it, as it does for the backend itself (the window's UI still
 /// expects 47810, so that is for testing the shell only).
@@ -49,6 +50,34 @@ impl Backend {
 #[tauri::command]
 fn setup_state(state: tauri::State<Backend>) -> String {
     state.setup.lock().unwrap().clone()
+}
+
+/// The newer version on the Releases page, if there is one. Only the downloadable build updates itself:
+/// a build from a checkout is updated with git.
+#[tauri::command]
+async fn update_check(app: AppHandle) -> Result<Option<String>, String> {
+    if !DIST {
+        return Ok(None);
+    }
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let update = updater.check().await.map_err(|e| e.to_string())?;
+    Ok(update.map(|u| u.version))
+}
+
+/// Download the newer version, check its signature, put it in place of this app and reopen. The index,
+/// chats and Python environment live in Application Support and are not touched; the new version brings
+/// its Python packages in line when it starts.
+#[tauri::command]
+async fn update_install(app: AppHandle) -> Result<(), String> {
+    if !DIST {
+        return Err("This build was made from a checkout; update it with git.".into());
+    }
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Err("This is already the newest version.".into());
+    };
+    update.download_and_install(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
+    app.restart() // quits the usual way first, which stops the backend
 }
 
 fn backend_running() -> bool {
@@ -118,7 +147,7 @@ fn start_packaged(app: &AppHandle) {
     let support = match std::env::var_os("SFX_SUPPORT_DIR") {
         Some(dir) => PathBuf::from(dir),
         None => match app.path().data_dir() {
-            Ok(dir) => dir.join("SFX Library"),
+            Ok(dir) => dir.join("SFX Librarian"),
             Err(e) => return fail(format!("no Application Support folder: {e}")),
         },
     };
@@ -206,10 +235,20 @@ fn start_backend(app: &AppHandle) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_drag::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Backend::default())
-        .invoke_handler(tauri::generate_handler![setup_state])
+        .invoke_handler(tauri::generate_handler![setup_state, update_check, update_install])
         .setup(|app| {
             start_backend(app.handle());
+            // For trying an update without a click: SFX_UPDATE_ON_LAUNCH=1 installs a newer version at once.
+            if DIST && std::env::var_os("SFX_UPDATE_ON_LAUNCH").is_some() {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = update_install(handle).await {
+                        eprintln!("update: {e}");
+                    }
+                });
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

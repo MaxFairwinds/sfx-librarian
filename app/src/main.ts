@@ -470,7 +470,7 @@ els.libTable.addEventListener("change", async (e) => {
 let scanWasRunning = false, embedRunning = false;
 // False until the backend answers; in the downloaded app that includes the first-launch setup.
 let ready = false;
-const NOT_READY = "SFX Library is still starting up. The first launch takes a few minutes; try again when the list appears.";
+const NOT_READY = "SFX Librarian is still starting up. The first launch takes a few minutes; try again when the list appears.";
 async function pollStatus() {
   try {
     const s = await api.status();
@@ -775,6 +775,27 @@ document.addEventListener("keydown", (e) => {
 });
 
 // ---------------------------------------------------------------- start
+// The downloadable app offers its own updates: a button appears when the Releases page has a newer version.
+const updateBtn = $<HTMLButtonElement>("btn-update");
+async function checkForUpdate() {
+  if (!inTauri || updateBtn.disabled) return;
+  const version = await invoke<string | null>("update_check").catch(() => null); // offline: ask again later
+  if (version) updateBtn.textContent = `Update to ${version}`;
+  updateBtn.hidden = !version;
+}
+updateBtn.addEventListener("click", async () => {
+  const label = updateBtn.textContent;
+  updateBtn.disabled = true;
+  updateBtn.textContent = "Updating…";
+  try {
+    await invoke("update_install"); // the app reopens itself as the new version
+  } catch (e) {
+    toast(`The update did not install: ${e}`);
+    updateBtn.textContent = label;
+    updateBtn.disabled = false;
+  }
+});
+
 async function start() {
   audio.volume = +els.vol.value;
   requestAnimationFrame(tick);
@@ -793,5 +814,7 @@ async function start() {
   await runSearch();
   els.q.focus();
   setInterval(pollStatus, 2000);
+  void checkForUpdate();
+  setInterval(checkForUpdate, 6 * 3600 * 1000);
 }
 void start();

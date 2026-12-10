@@ -1,9 +1,10 @@
 #!/bin/sh
 # Build the downloadable app: one disk image that runs on Apple silicon and Intel Macs and needs nothing
 # installed first. The backend's source and the `uv` program go inside the app; on first launch the app has
-# `uv` download Python and the backend's packages into ~/Library/Application Support/SFX Library.
+# `uv` download Python and the backend's packages into ~/Library/Application Support/SFX Librarian.
 #
-# The result is release/SFX-Library-<version>.dmg. With a Developer ID Application certificate and a stored
+# The result is release/SFX-Librarian-<version>.dmg, plus the two files the app's own updater reads (see
+# update_files below). With a Developer ID Application certificate and a stored
 # notarization login it is signed and notarized; without them it is signed ad hoc, and macOS asks the person
 # who downloads it to confirm opening it (see the README).
 set -e
@@ -11,7 +12,7 @@ cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 
 UV_VERSION=0.13.13
-APP="SFX Library.app"
+APP="SFX Librarian.app"
 VERSION=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' src-tauri/tauri.conf.json | head -1)
 RES=src-tauri/dist-res
 TMP=$(mktemp -d)
@@ -38,7 +39,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 RUSTFLAGS="--cfg sfx_dist --remap-path-prefix=$HOME=~" npm run tauri build -- --target universal-apple-darwin --config src-tauri/tauri.dist.conf.json
 
 BUILT="src-tauri/target/universal-apple-darwin/release/bundle/macos/$APP"
-OUT="release/SFX-Library-$VERSION.dmg"
+OUT="release/SFX-Librarian-$VERSION.dmg"
 # A Developer ID Application certificate in the keychain is used when there is one (SFX_SIGN_IDENTITY names
 # another). Notarizing also needs a login stored once with:
 #   xcrun notarytool store-credentials sfx-notary --apple-id <Apple ID> --team-id <team>
@@ -58,12 +59,41 @@ dmg() {   # the disk image: the app beside a shortcut to Applications
   mkdir -p release "$TMP/dmg"
   cp -R "$BUILT" "$TMP/dmg/"
   ln -s /Applications "$TMP/dmg/Applications"
-  hdiutil create -quiet -volname "SFX Library" -srcfolder "$TMP/dmg" -format UDZO "$OUT"
+  hdiutil create -quiet -volname "SFX Librarian" -srcfolder "$TMP/dmg" -format UDZO "$OUT"
+}
+
+# What an installed app updates itself from: the finished app as a .tar.gz, signed with the update key, and
+# latest.json, which names the version and where that archive is. Both are uploaded to the GitHub release
+# beside the disk image; the app reads <repository>/releases/latest/download/latest.json. The key is not the
+# Apple one: it was made once with `npx tauri signer generate --ci -w <file>`, its public half is in
+# tauri.conf.json, and an app only accepts updates signed with it, so keep the file safe and out of git.
+UPDATE_KEY=${SFX_UPDATE_KEY:-$HOME/sfx-signing/updater.key}
+RELEASES=${SFX_RELEASES_URL:-https://github.com/MaxFairwinds/sfx-librarian/releases}
+update_files() {
+  if [ ! -f "$UPDATE_KEY" ]; then
+    echo "No update key at $UPDATE_KEY: the files for in-app updates were not made."
+    return
+  fi
+  archive="SFX-Librarian-$VERSION.app.tar.gz"
+  rm -f "release/$archive" "release/$archive.sig" release/latest.json
+  mkdir -p release
+  COPYFILE_DISABLE=1 tar -czf "release/$archive" -C "$(dirname "$BUILT")" "$APP"
+  npx tauri signer sign -f "$UPDATE_KEY" -p "" --app-version "$VERSION" "release/$archive" >/dev/null
+  url="$RELEASES/download/v$VERSION/$archive"
+  sig=$(cat "release/$archive.sig")
+  {
+    printf '{\n  "version": "%s",\n  "pub_date": "%s",\n  "platforms": {\n' "$VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '    "darwin-aarch64": { "url": "%s", "signature": "%s" },\n' "$url" "$sig"
+    printf '    "darwin-x86_64": { "url": "%s", "signature": "%s" }\n  }\n}\n' "$url" "$sig"
+  } > release/latest.json
+  rm "release/$archive.sig"
+  echo "Built release/$archive and release/latest.json for in-app updates"
 }
 
 if [ -z "$IDENTITY" ]; then
   codesign --force --deep --sign - "$BUILT"
   dmg
+  update_files
   echo "Built $OUT ($(du -h "$OUT" | cut -f1)), signed ad hoc: no Developer ID Application certificate was found,"
   echo "so macOS will ask whoever downloads it to confirm opening it."
   exit 0
@@ -79,6 +109,7 @@ codesign --verify --deep --strict "$BUILT"
 if ! xcrun notarytool history --keychain-profile "$PROFILE" $KEYCHAIN_ARG >/dev/null 2>&1; then
   dmg
   codesign --force --timestamp --sign "$IDENTITY" "$OUT"
+  update_files
   echo "Built $OUT, signed as $IDENTITY but NOT notarized: no notarization login named $PROFILE"
   echo "(see the comment in this script). macOS will still ask downloaders to confirm opening it."
   exit 0
@@ -88,6 +119,7 @@ fi
 ditto -c -k --keepParent "$BUILT" "$TMP/app.zip"
 xcrun notarytool submit "$TMP/app.zip" --keychain-profile "$PROFILE" $KEYCHAIN_ARG --wait
 xcrun stapler staple "$BUILT"
+update_files
 dmg
 codesign --force --timestamp --sign "$IDENTITY" "$OUT"
 xcrun notarytool submit "$OUT" --keychain-profile "$PROFILE" $KEYCHAIN_ARG --wait

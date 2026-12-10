@@ -1,8 +1,8 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "SFX Library",
+  "productName": "SFX Librarian",
   "version": "0.1.0",
-  "identifier": "local.sfx-library-manager",
+  "identifier": "io.github.maxfairwinds.sfx-librarian",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [
-      { "label": "main", "title": "SFX Library", "width": 1320, "height": 860, "minWidth": 940, "minHeight": 600 }
+      { "label": "main", "title": "SFX Librarian", "width": 1320, "height": 860, "minWidth": 940, "minHeight": 600 }
     ],
     "security": { "csp": null }
   },
@@ -19,5 +19,12 @@
     "active": true,
     "targets": ["app"],
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDIwQzVFNTQ3MThENTI0NDAKUldSQUpOVVlSK1hGSUVjM04xOEhCQ1Y1enAzdGdXNmdrK1NjZm5qMnpOUzl0QXFwOHB2K29CZ3IK",
+      "endpoints": ["https://github.com/MaxFairwinds/sfx-librarian/releases/latest/download/latest.json"],
+      "requireSignedVersion": true
+    }
   }
 }
