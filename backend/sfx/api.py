@@ -43,6 +43,19 @@ def conn():
         c.close()
 
 
+def _warm():
+    """Load the vectors and the matching model as the app starts. Left to the first search, that search
+    (or the assistant's first question) waits a minute or more while a cold disk reads them."""
+    try:
+        with conn() as c:
+            _semantic(c)
+    except Exception:
+        pass  # the first search tries again and reports what is wrong
+
+
+threading.Thread(target=_warm, daemon=True).start()
+
+
 def _file(c, file_id: int):
     row = c.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
     if not row:
