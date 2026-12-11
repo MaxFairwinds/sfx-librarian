@@ -34,7 +34,8 @@ curl -fsSL -o "$TMP/$file" "$url"
 curl -fsSL -o "$TMP/$file.sha256" "$url.sha256"
 (cd "$TMP" && sha256sum -c "$file.sha256" >/dev/null)
 if [ "$system" = windows ]; then
-  unzip -q "$TMP/$file" uv.exe -d "$RES/bin"
+  # Windows' own tar reads zip files; Git Bash has no unzip.
+  "$SYSTEMROOT/System32/tar.exe" -xf "$(cygpath -w "$TMP/$file")" -C "$(cygpath -w "$RES/bin")" uv.exe
 else
   tar -xzf "$TMP/$file" -C "$TMP"
   cp "$TMP/uv-x86_64-unknown-linux-gnu/uv" "$RES/bin/uv"
