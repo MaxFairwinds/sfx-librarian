@@ -254,34 +254,45 @@ fn start_packaged(app: &AppHandle) {
     state.say(if done_for.is_empty() { "installing" } else if done_for.trim() != version { "updating" } else { "starting" });
 
     // Quick when nothing changed; after an app update it brings the packages in line with the new version.
-    let log = File::create(&log_path).and_then(|f| Ok((f.try_clone()?, f)));
-    let mut sync = background(&uv);
-    sync.args(["sync", "--frozen", "--no-install-project", "--no-dev", "--project"])
-        .arg(&backend)
-        .env("UV_PROJECT_ENVIRONMENT", &venv)
-        .env("UV_CACHE_DIR", support.join("uv-cache"))
-        .env("UV_PYTHON_INSTALL_DIR", support.join("python"))
-        .env("UV_PYTHON_PREFERENCE", "only-managed")
-        .env("UV_NO_PROGRESS", "1")
-        .stdin(Stdio::null());
-    if let Ok((out, err)) = log {
-        sync.stdout(out).stderr(err);
+    // A slow connection can time a download out part-way. What was fetched is kept, so trying again
+    // carries on from there: the first setup gets a few goes before giving up.
+    let tries = if done_for.is_empty() { 4 } else { 1 };
+    let mut synced = false;
+    for attempt in 0..tries {
+        let log = fs::OpenOptions::new().create(true).write(true).truncate(attempt == 0).append(attempt > 0).open(&log_path);
+        let log = log.and_then(|f| Ok((f.try_clone()?, f)));
+        let mut sync = background(&uv);
+        sync.args(["sync", "--frozen", "--no-install-project", "--no-dev", "--project"])
+            .arg(&backend)
+            .env("UV_PROJECT_ENVIRONMENT", &venv)
+            .env("UV_CACHE_DIR", support.join("uv-cache"))
+            .env("UV_PYTHON_INSTALL_DIR", support.join("python"))
+            .env("UV_PYTHON_PREFERENCE", "only-managed")
+            .env("UV_NO_PROGRESS", "1")
+            .env("UV_HTTP_TIMEOUT", "300")
+            .stdin(Stdio::null());
+        if let Ok((out, err)) = log {
+            sync.stdout(out).stderr(err);
+        }
+        synced = match sync.spawn() {
+            Ok(child) => {
+                if !keep(&state, child) {
+                    return;
+                }
+                match wait_kept(&state) {
+                    Some(ok) => ok,
+                    None => return, // quitting
+                }
+            }
+            Err(e) => {
+                eprintln!("could not run {}: {e}", uv.display());
+                false
+            }
+        };
+        if synced {
+            break;
+        }
     }
-    let synced = match sync.spawn() {
-        Ok(child) => {
-            if !keep(&state, child) {
-                return;
-            }
-            match wait_kept(&state) {
-                Some(ok) => ok,
-                None => return, // quitting
-            }
-        }
-        Err(e) => {
-            eprintln!("could not run {}: {e}", uv.display());
-            false
-        }
-    };
     if !synced && done_for.is_empty() {
         return fail(format!(
             "the first-time setup did not finish. It needs an internet connection; quit and open the app to try again. Details are in {}",

@@ -61,8 +61,10 @@ def find_cli() -> str | None:
     found = shutil.which("soundcraft-cli")
     if found:
         return found
-    for folder in ("/usr/local/bin", "/opt/homebrew/bin", "~/.cargo/bin", "~/bin"):
-        p = Path(folder).expanduser() / "soundcraft-cli"
+    local = os.environ.get("LOCALAPPDATA")   # where SoundCraft's Windows installer puts it
+    windows = [Path(local) / "Programs" / "ArtCraft" / "SoundCraft"] if local else []
+    for folder in ("/usr/local/bin", "/usr/bin", "/opt/homebrew/bin", "~/.cargo/bin", "~/.local/bin", "~/bin", *windows):
+        p = Path(folder).expanduser() / ("soundcraft-cli.exe" if windows else "soundcraft-cli")
         if p.is_file():
             return str(p)
     return None
