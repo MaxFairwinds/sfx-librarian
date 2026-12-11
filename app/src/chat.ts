@@ -189,7 +189,7 @@ export function initChat(hooks: ChatHooks) {
     input.focus();
   }
 
-  // ---- sign-in: shown when Claude has no account or key to use on this Mac
+  // ---- sign-in: shown when Claude has no account or key to use on this computer
   const signin = $("chat-signin"), signinBtn = $<HTMLButtonElement>("chat-signin-btn"), signinText = signin.querySelector("span")!;
   const signedIn = async () => {
     try { return !!(await (await fetch(`${API}/assistant/account`)).json()).signed_in; } catch { return null; } // backend not up yet
@@ -215,7 +215,7 @@ export function initChat(hooks: ChatHooks) {
   signinBtn.addEventListener("click", async () => {
     const r = await post("/assistant/sign-in").catch(() => null);
     if (!r?.ok) { signinText.textContent = "Could not start the sign-in. Quit SFX Librarian, open it again and try once more."; return; }
-    signinText.textContent = "A Terminal window has opened and your browser will follow. Sign in there; this panel changes by itself when you are done.";
+    signinText.textContent = "A terminal window has opened and your browser will follow. Sign in there; this panel changes by itself when you are done.";
     signinBtn.hidden = true;
     const mine = ++waiting;
     for (let i = 0; i < 200 && mine === waiting; i++) {   // about ten minutes

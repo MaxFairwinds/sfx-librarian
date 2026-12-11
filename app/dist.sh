@@ -63,31 +63,16 @@ dmg() {   # the disk image: the app beside a shortcut to Applications
 }
 
 # What an installed app updates itself from: the finished app as a .tar.gz, signed with the update key, and
-# latest.json, which names the version and where that archive is. Both are uploaded to the GitHub release
-# beside the disk image; the app reads <repository>/releases/latest/download/latest.json. The key is not the
-# Apple one: it was made once with `npx tauri signer generate --ci -w <file>`, its public half is in
-# tauri.conf.json, and an app only accepts updates signed with it, so keep the file safe and out of git.
-UPDATE_KEY=${SFX_UPDATE_KEY:-$HOME/sfx-signing/updater.key}
-RELEASES=${SFX_RELEASES_URL:-https://github.com/MaxFairwinds/sfx-librarian/releases}
+# latest.json, which names the version and where that archive is (latest-json.sh writes it). Both are uploaded
+# to the GitHub release beside the disk image; the app reads <repository>/releases/latest/download/latest.json.
+# The key is not the Apple one: it was made once with `npx tauri signer generate --ci -w <file>`, its public
+# half is in tauri.conf.json, and an app only accepts updates signed with it, so keep the file safe and out of git.
 update_files() {
-  if [ ! -f "$UPDATE_KEY" ]; then
-    echo "No update key at $UPDATE_KEY: the files for in-app updates were not made."
-    return
-  fi
   archive="SFX-Librarian-$VERSION.app.tar.gz"
-  rm -f "release/$archive" "release/$archive.sig" release/latest.json
+  rm -f "release/$archive" release/latest.json
   mkdir -p release
   COPYFILE_DISABLE=1 tar -czf "release/$archive" -C "$(dirname "$BUILT")" "$APP"
-  npx tauri signer sign -f "$UPDATE_KEY" -p "" --app-version "$VERSION" "release/$archive" >/dev/null
-  url="$RELEASES/download/v$VERSION/$archive"
-  sig=$(cat "release/$archive.sig")
-  {
-    printf '{\n  "version": "%s",\n  "pub_date": "%s",\n  "platforms": {\n' "$VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    printf '    "darwin-aarch64": { "url": "%s", "signature": "%s" },\n' "$url" "$sig"
-    printf '    "darwin-x86_64": { "url": "%s", "signature": "%s" }\n  }\n}\n' "$url" "$sig"
-  } > release/latest.json
-  rm "release/$archive.sig"
-  echo "Built release/$archive and release/latest.json for in-app updates"
+  sh latest-json.sh   # also lists a Windows installer and a Linux AppImage of this version found in release/
 }
 
 if [ -z "$IDENTITY" ]; then

@@ -2,9 +2,9 @@
 as its tools.
 
 The SDK runs the Claude Code program that ships inside the `claude-agent-sdk` package, and that program signs in
-the way Claude Code does on this Mac (the claude.ai subscription login), so no API key is involved. Claude gets no
+the way Claude Code does on this computer (the claude.ai subscription login), so no API key is involved. Claude gets no
 file, shell or web tools here: only the functions in `_tools` below. Two of them reach past the index: choose_video
-opens the Mac's file picker, and spot_video reads the chosen video and writes the spotting output folder.
+opens the system's file picker, and spot_video reads the chosen video and writes the spotting output folder.
 """
 from __future__ import annotations
 
@@ -22,15 +22,16 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import config, features, search
+from . import config, desktop, features, search
 
 MODEL = os.environ.get("SFX_ASSISTANT_MODEL", "claude-haiku-5-5")
 MAX_SHOWN = 200
 # Chats are kept apart from index.db, so replacing the index (say with one embedded on another Mac) keeps them.
 CHATS_DB = config.HOME / "chats.db"
 
-SYSTEM = """You are the assistant inside SFX Librarian, a Mac app a sound designer uses to find sound effects in \
-their own libraries and drag them into their DAW. You help them find the right clips.
+SYSTEM = """You are the assistant inside SFX Librarian, a desktop app (macOS, Windows, Linux) a sound designer uses \
+to find sound effects in their own libraries and drag them into their DAW. You help them find the right clips, and \
+you can explain how the app works.
 
 How to work:
 - Search with search_sounds. `query` is keywords matched against names, descriptions, categories and folder names: \
@@ -39,7 +40,7 @@ plain description of how the sound itself sounds ("heavy wooden door slamming in
 against the audio by a sound-matching model, so describe the sound, not the scene or the story. Using both in one \
 call usually works best. Run several different searches before you answer when the first is thin or off target.
 - similar_sounds finds sounds that sound like one you already have. sounds_like_file does the same from any \
-audio file on the user's Mac that is not in the library (a temp sound, a bounce, a reference): ask for its path or \
+audio file on the user's computer that is not in the library (a temp sound, a bounce, a reference): ask for its path or \
 call choose_file with kind "audio".
 - Each sound has measured properties: level in dB, pitch when it has one clear pitch, dark or bright, sharp or slow \
 attack. search_sounds can order by them (sort_by: loudest, quietest, brightest, darkest, highest, lowest, sharpest, \
@@ -58,13 +59,40 @@ Spotting a video:
 look at still frames to list what needs sound (ambiences, effects, foley), searches the library for each cue, and \
 writes a cue sheet, markers and, when SoundCraft is installed, a SoundCraft session. It takes from under a minute to several minutes.
 - If they have not given the file's full path, call choose_file with kind "video" first: it opens a file picker \
-on their Mac.
+on their computer.
 - Before the first run on a video, tell the user in one sentence that still frames of it are sent to Anthropic to \
 be described, the same way this chat is. Do not ask for confirmation again if they already told you to go ahead.
 - Afterwards, say how many cues were found, name the collection the candidates are in and the output folder, and \
 list the cues briefly with the top candidate of each. Offer to dig further on any cue with your search tools.
 - For a scene described only in words (no video), do not use spot_video: work out the cues yourself, search for \
 each, and put the picks in the list or a collection.
+
+How the app works (answer questions about it from this; if it is not covered here, say you do not know):
+- Everything runs on the user's own computer. The library folders are only read: the app keeps an index (a local \
+database) of names, embedded metadata, measurements and vectors. Audio files are never moved, and are changed only \
+when the user chooses "Save and write into file" in the edit dialog. Nothing from the library is uploaded.
+- Keyword search is full-text search (SQLite FTS5, BM25 ranking) over file names, descriptions, keywords, \
+categories, library and folder names.
+- Sound matching (search by meaning, "More like this", "Match a file") uses CLAP, Contrastive Language-Audio \
+Pretraining: the open model "larger_clap_general" from LAION, run locally. It turns audio and text into vectors in \
+one shared space, so a written description can be compared with how a sound actually sounds, and one sound with \
+another. Each file is listened to in 10-second windows at 48 kHz (long files are sampled; files over 30 seconds \
+also keep a vector per window, so one part of a long recording can match). It is built once per library with \
+"Build sound matching" in the Libraries dialog; the first time downloads the model (about 800 MB). A normal search \
+combines the keyword ranking and the sound-matching ranking (reciprocal rank fusion).
+- Measured properties (level, peak, brightness, noisiness, pitch, attack) are plain signal measurements, not a model.
+- "Suggested" categories, descriptions and keywords for files that came without them are written by Claude from the \
+file and folder names, or from the descriptions of sound-alikes when the name says nothing. They can be reviewed, \
+applied or undone in the "Suggested details" dialog.
+- Dragging hands the DAW the original file; formats a DAW may not take (FLAC, MP3, OGG) are converted to a WAV copy \
+first. A selected region of the waveform drags as a 48 kHz, 24-bit WAV of just that part.
+- Favorites, collections and "used in" marks organise picks. Keys: / search, arrows move and preview, space play, \
+F favorite, S more like this, E edit details, A assistant, L loop, M mono.
+- You are Claude ({model}), running through the Claude Agent SDK on the user's own Claude subscription, so your \
+answers count against that plan's limits. Only this chat and, when spotting a video, still frames of it go to \
+Anthropic. The audio itself never does.
+- The app is free and open source (github.com/MaxFairwinds/sfx-librarian) and updates itself with the Update button \
+when a new version is out.
 
 How to answer:
 - Refer to a sound by its id written as #123 followed by its name; the app turns #123 into a link that plays it.
@@ -76,7 +104,7 @@ The measured properties are facts you may state. A description marked "suggested
 file name or from sound-alikes, not by the library's maker: treat it as a guess.
 - If nothing fits, say so and say what you searched for.
 - A note in square brackets at the start of a message tells you what the user has selected in the app; "this one" \
-or "these" refers to it."""
+or "these" refers to it.""".replace("{model}", MODEL)
 
 
 # ---------------------------------------------------------------- what Claude sees of a sound
@@ -213,7 +241,7 @@ def _my_activity(a: dict) -> str:
     order = sorted(by_file, key=lambda i: ("dragged" in by_file[i], max(v[1] for v in by_file[i].values())), reverse=True)
     order = order[:max(1, min(int(a.get("limit") or 20), 60))]
     rows = {r["id"]: r for r in _rows(order)}
-    day = lambda t: time.strftime("%b %-d", time.localtime(t))
+    day = lambda t: f"{time.strftime('%b', time.localtime(t))} {time.localtime(t).tm_mday}"   # no %-d on Windows
     words = {"dragged": "dragged into their DAW", "played": "listened to"}
     lines = []
     for i in order:
@@ -234,27 +262,9 @@ class _Stopped(Exception):
 
 
 def pick_file(kind: str) -> str | None:
-    """Open the Mac's file picker for a video, an audio file, or a folder of sounds. Blocks until the user picks;
-    None if they cancel."""
-    if kind == "folder":
-        choose = 'choose folder with prompt "Choose a folder of sound effects to add as a library"'
-    else:
-        prompt, types = {"video": ("Choose the video to spot", '{"public.movie"}'),
-                         "audio": ("Choose a sound to match", '{"public.audio", "public.movie"}')}[
-            kind if kind in ("video", "audio") else "audio"]
-        choose = f'choose file with prompt "{prompt}" of type {types}'
-    script = ('tell application "System Events"\nactivate\n'
-              f'set f to {choose}\n'
-              'end tell\nreturn POSIX path of f')
-    try:
-        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=600)
-    except subprocess.TimeoutExpired:
-        raise ValueError("Nobody chose a file within ten minutes.")
-    if r.returncode != 0:
-        if "-128" in r.stderr:
-            return None
-        raise ValueError(f"The file picker could not be opened: {r.stderr.strip()[:200]}")
-    return r.stdout.strip()
+    """Open the system's file picker for a video, an audio file, or a folder of sounds. Blocks until the user
+    picks; None if they cancel."""
+    return desktop.pick_file(kind)
 
 
 def _choose_file(a: dict) -> str:
@@ -638,7 +648,7 @@ class Conversation:
 def _explain(message: str) -> str:
     low = message.lower()
     if "log in" in low or "login" in low or "authenticat" in low or "api key" in low:
-        return (f"{message} Claude is not signed in on this Mac. Click Sign in to Claude below, sign in with "
+        return (f"{message} Claude is not signed in on this computer. Click Sign in to Claude below, sign in with "
                 "your Claude account in the browser, then ask again.").strip()
     return message
 
@@ -649,7 +659,7 @@ def cli_path() -> str:
     from pathlib import Path
     found = sorted(Path(claude_agent_sdk.__file__).parent.glob("_bundled/claude*"))
     if not found:
-        raise FileNotFoundError("claude-agent-sdk has no bundled Claude Code program on this Mac; "
+        raise FileNotFoundError("claude-agent-sdk has no bundled Claude Code program on this computer; "
                                 "install Claude Code and run `claude auth login` instead")
     return str(found[0])
 
@@ -670,7 +680,7 @@ _account_seen: tuple[float, dict] | None = None
 
 
 def account_now(fresh: bool = False) -> dict:
-    """Whether Claude can be reached from this Mac, and how: an API key in the environment, or the Claude
+    """Whether Claude can be reached from this computer, and how: an API key in the environment, or the Claude
     account signed in here. Says nothing about who the account belongs to. Asking Claude Code takes a
     second or more, so a "signed in" answer is reused for a minute; "not signed in" is always asked again,
     so the app notices a sign-in straight away."""
@@ -680,7 +690,7 @@ def account_now(fresh: bool = False) -> dict:
     if not fresh and _account_seen and time.monotonic() - _account_seen[0] < 60:
         return _account_seen[1]
     try:
-        got = subprocess.run([cli_path(), "auth", "status"], capture_output=True, text=True, timeout=30,
+        got = subprocess.run([cli_path(), "auth", "status"], capture_output=True, text=True, timeout=90,
                              stdin=subprocess.DEVNULL)
         info = json.loads(got.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
@@ -691,7 +701,7 @@ def account_now(fresh: bool = False) -> dict:
     return found
 
 
-NOT_SIGNED_IN = "Claude is not signed in on this Mac. Click Sign in to Claude below, then ask again."
+NOT_SIGNED_IN = "Claude is not signed in on this computer. Click Sign in to Claude below, then ask again."
 
 
 @router.get("/assistant/account")
@@ -701,22 +711,19 @@ def account():
 
 @router.post("/assistant/sign-in")
 def sign_in():
-    """Open a Terminal window running Claude's own sign-in, which opens the browser. The app never sees the
+    """Open a terminal window running Claude's own sign-in, which opens the browser. The app never sees the
     password or the token: Claude Code keeps the sign-in, the same way it does for its own use."""
     try:
         cli = cli_path()
     except FileNotFoundError as e:
         raise HTTPException(500, str(e))
-    config.CACHE.mkdir(parents=True, exist_ok=True)
-    script = config.CACHE / "Sign in to Claude.command"
-    quoted = "'" + cli.replace("'", "'\\''") + "'"
-    script.write_text("#!/bin/sh\ncd \"$HOME\"\nclear\n"
-                      "echo 'Signing SFX Librarian in to Claude. Your browser will open: sign in there with your "
-                      "Claude account.'\necho\n"
-                      f"{quoted} auth login\n"
-                      "echo\necho 'You can close this window and go back to SFX Librarian.'\n")
-    script.chmod(0o755)
-    subprocess.Popen(["open", str(script)])
+    try:
+        desktop.run_in_terminal(
+            config.CACHE, "Sign in to Claude",
+            "Signing SFX Librarian in to Claude. Your browser will open: sign in there with your Claude account.",
+            cli, ["auth", "login"], "You can close this window and go back to SFX Librarian.")
+    except OSError as e:
+        raise HTTPException(500, str(e))
     return {"ok": True}
 
 

@@ -62,6 +62,16 @@ sh dist.sh             # release/SFX-Librarian-<version>.dmg
 
 This builds the shell for both processor types and puts the backend's source and the `uv` program inside the app, which then installs its own Python environment on first launch (see [Download and install](#download-and-install)). It needs Rust, Node.js and an internet connection. When the keychain holds a Developer ID Application certificate and a notarization login (the script's comments say how to store one), the image is signed and notarized, and opens on a double-click. Otherwise it is signed ad hoc and downloaders get the Open Anyway step.
 
+### Windows and Linux builds
+
+`app/dist-other.sh` builds the Windows installer and the Linux AppImage and `.deb` the same way: the backend's source and `uv` inside the app, Python and the packages downloaded on first launch into `%LOCALAPPDATA%\io.github.maxfairwinds.sfx-librarian` or `~/.local/share/SFX Librarian`. It runs on the system it builds for (Git Bash on Windows). The GitHub build "Build Windows and Linux" runs it for a `v*` tag, or by hand from the Actions page, and keeps the results as downloadable artifacts.
+
+The Windows installer is not signed with a Microsoft certificate. Windows shows "Windows protected your PC" when it is run: click More info, then Run anyway. A PC with Smart App Control turned on refuses it outright.
+
+Not yet tried on real Windows or Linux machines: treat these builds as experimental until they have been.
+
+To release for all three systems: after `dist.sh` on the Mac, download the artifacts of the GitHub build for the same version into `app/release/`, run `sh latest-json.sh` there (it signs each for the in-app updater and lists all of them in `latest.json`), and upload everything in `release/` to the GitHub release.
+
 To release a version: raise `version` in `app/src-tauri/tauri.conf.json` (and `Cargo.toml`, `package.json`), run `dist.sh`, and publish a GitHub release tagged `v<version>` holding the three files from `release/`: the disk image, `SFX-Librarian-<version>.app.tar.gz` and `latest.json`. Installed apps read `latest.json` from the latest published release and offer the update. The archive is signed with the update key (`~/sfx-signing/updater.key` on the build Mac, or `SFX_UPDATE_KEY`); apps accept only updates signed with it, so a lost key means everyone has to download the next version by hand.
 
 ## Setting up on a second Mac

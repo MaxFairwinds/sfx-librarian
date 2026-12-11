@@ -259,7 +259,12 @@ class VectorIndex:
     def refresh(self, conn: sqlite3.Connection, force: bool = False) -> None:
         if not force and time.time() - self.checked < 5:
             return
-        with self.lock:
+        # Reading every vector from a cold disk takes a minute or two for a big library. Whoever is not the
+        # one reading carries on with what is loaded so far (nothing, the first time) instead of waiting:
+        # the app opens at once and searches by keyword until matching by meaning is ready.
+        if not self.lock.acquire(blocking=force):
+            return
+        try:
             self.checked = time.time()
             model = active_model(conn)
             stamp = (model,) + tuple(conn.execute(
@@ -283,6 +288,12 @@ class VectorIndex:
             self.seg_start = np.array([sstart[i] for i in keep], dtype=np.float32)
             self.segs = np.stack([svecs[i] for i in keep]) if keep else np.zeros((0, dim), dtype=np.float32)
             self.model, self.stamp = model, stamp
+        finally:
+            self.lock.release()
+
+    @property
+    def loading(self) -> bool:
+        return self.lock.locked()
 
     def __len__(self) -> int:
         return len(self.ids)

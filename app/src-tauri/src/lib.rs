@@ -4,8 +4,9 @@
 //! Two ways to find the backend:
 //! - built from a checkout (`npm run app`): the checkout's `backend/.venv`, as set up with `uv sync`;
 //! - the downloadable build (`sh dist.sh`): the backend's source and the `uv` program are inside the app.
-//!   On first launch `uv` downloads Python and the backend's packages into
-//!   `~/Library/Application Support/SFX Librarian`, where the index and chats are kept too.
+//!   On first launch `uv` downloads Python and the backend's packages into the app's support folder
+//!   (`~/Library/Application Support/SFX Librarian` on macOS, `%LOCALAPPDATA%\io.github.maxfairwinds.sfx-librarian` on Windows,
+//!   `~/.local/share/SFX Librarian` on Linux), where the index and chats are kept too.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -58,7 +59,7 @@ fn setup_state(state: tauri::State<Backend>) -> String {
 /// a build from a checkout is updated with git.
 #[tauri::command]
 async fn update_check(app: AppHandle) -> Result<Option<String>, String> {
-    if !DIST {
+    if !can_update() {
         return Ok(None);
     }
     let updater = app.updater().map_err(|e| e.to_string())?;
@@ -67,7 +68,7 @@ async fn update_check(app: AppHandle) -> Result<Option<String>, String> {
 }
 
 /// Download the newer version, check its signature, put it in place of this app and reopen. The index,
-/// chats and Python environment live in Application Support and are not touched; the new version brings
+/// chats and Python environment live in the app's support folder and are not touched; the new version brings
 /// its Python packages in line when it starts.
 #[tauri::command]
 async fn update_install(app: AppHandle) -> Result<(), String> {
@@ -82,12 +83,36 @@ async fn update_install(app: AppHandle) -> Result<(), String> {
     app.restart() // quits the usual way first, which stops the backend
 }
 
+/// Only the downloadable build updates itself, and on Linux only the AppImage: a .deb belongs to the
+/// system's package manager, which this app cannot write over.
+fn can_update() -> bool {
+    DIST && (!cfg!(target_os = "linux") || std::env::var_os("APPIMAGE").is_some())
+}
+
+/// Windows hands out the app's folder in a long form (`\\?\C:\...`) that some programs do not take.
+fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if cfg!(windows) && !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 fn backend_running() -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port()));
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
-/// True when the backend already answering on the port says it runs as a different Mac user: the app left
+/// Who this app runs as, spelled the way the backend's /whoami spells it (`desktop.user` there).
+fn me() -> Option<String> {
+    if cfg!(windows) {
+        let part = |name: &str| std::env::var(name).unwrap_or_default();
+        return Some(format!("{}\\{}", part("USERDOMAIN"), part("USERNAME")).to_lowercase());
+    }
+    let out = Command::new("id").arg("-u").output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// True when the backend already answering on the port says it runs as a different user: the app left
 /// open in another account behind fast user switching. Its library and Claude sign-in are that user's.
 fn backend_is_someone_elses() -> bool {
     let ask = || -> Option<String> {
@@ -97,11 +122,10 @@ fn backend_is_someone_elses() -> bool {
         stream.write_all(b"GET /whoami HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").ok()?;
         let mut reply = String::new();
         stream.read_to_string(&mut reply).ok()?;
-        let digits: String = reply.split("\"uid\":").nth(1)?.trim_start().chars().take_while(char::is_ascii_digit).collect();
-        Some(digits)
+        let body: serde_json::Value = serde_json::from_str(reply.split("\r\n\r\n").nth(1)?).ok()?;
+        Some(body.get("user")?.as_str()?.to_string())
     };
-    let me = Command::new("/usr/bin/id").arg("-u").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    match (ask(), me) {
+    match (ask(), me()) {
         (Some(theirs), Some(mine)) => !theirs.is_empty() && theirs != mine,
         _ => false, // no answer to the question: an older backend, or one started by hand
     }
@@ -115,8 +139,54 @@ fn checkout_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(CHECKOUT))
 }
 
+/// A program run in the background. On Windows it gets no console window of its own.
+fn background(program: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    // An AppImage starts the app with its own folder put into many settings (library and Python paths
+    // among them), which is right for the app and wrong for anything else: Python then looks for its own
+    // files inside the AppImage. Programs this app starts get those settings without the AppImage's entries.
+    #[cfg(target_os = "linux")]
+    if let Some(appdir) = std::env::var("APPDIR").ok().filter(|d| !d.is_empty()) {
+        for (name, value) in std::env::vars() {
+            if !value.contains(&appdir) {
+                continue;
+            }
+            let rest: Vec<&str> = value.split(':').filter(|part| !part.contains(&appdir)).collect();
+            if rest.iter().all(|part| part.is_empty()) {
+                cmd.env_remove(&name);
+            } else {
+                cmd.env(&name, rest.join(":"));
+            }
+        }
+        cmd.env_remove("PYTHONDONTWRITEBYTECODE");
+    }
+    cmd
+}
+
+/// Where a Python environment keeps its interpreter.
+fn python_in(venv: &Path) -> PathBuf {
+    if cfg!(windows) { venv.join("Scripts").join("python.exe") } else { venv.join("bin").join("python") }
+}
+
+/// Stop a program this app started, and on Windows what it started in turn: there the environment's
+/// python.exe can be a small launcher with the real interpreter running under it.
+fn stop(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let _ = background(Path::new("taskkill")).args(["/PID", &child.id().to_string(), "/T", "/F"]).output();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn serve(python: &Path, dir: &Path) -> Command {
-    let mut cmd = Command::new(python);
+    let mut cmd = background(python);
     cmd.args(["-m", "sfx.cli", "serve", "--quiet"]).current_dir(dir).stdin(Stdio::null());
     cmd
 }
@@ -125,8 +195,7 @@ fn serve(python: &Path, dir: &Path) -> Command {
 fn keep(state: &Backend, mut child: Child) -> bool {
     let mut slot = state.child.lock().unwrap();
     if state.quitting.load(Ordering::SeqCst) {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop(&mut child);
         return false;
     }
     *slot = Some(child);
@@ -152,31 +221,45 @@ fn wait_kept(state: &Backend) -> Option<bool> {
     }
 }
 
-/// True on Apple silicon, also when this program itself runs translated as an Intel one.
-fn apple_silicon() -> bool {
-    Command::new("/usr/sbin/sysctl")
+/// The `uv` program inside the app. The Mac app is one build for both kinds of Mac and carries both; it
+/// picks by the machine, also when this program itself runs translated as an Intel one.
+fn uv_name() -> &'static str {
+    if cfg!(windows) {
+        return "uv.exe";
+    }
+    if !cfg!(target_os = "macos") {
+        return "uv";
+    }
+    let apple_silicon = Command::new("/usr/sbin/sysctl")
         .args(["-n", "hw.optional.arm64"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
-        .unwrap_or(cfg!(target_arch = "aarch64"))
+        .unwrap_or(cfg!(target_arch = "aarch64"));
+    if apple_silicon { "uv-aarch64" } else { "uv-x86_64" }
 }
 
 /// The downloadable build: install or update the backend's Python environment, then start the backend.
 fn start_packaged(app: &AppHandle) {
     let state = app.state::<Backend>();
     let fail = |what: String| state.say(&format!("failed: {what}"));
-    let Ok(resources) = app.path().resource_dir() else { return fail("the app's own files were not found".into()) };
+    let Ok(resources) = app.path().resource_dir().map(plain) else { return fail("the app's own files were not found".into()) };
     let support = match std::env::var_os("SFX_SUPPORT_DIR") {
         Some(dir) => PathBuf::from(dir),
-        None => match app.path().data_dir() {
+        // On Windows the installer puts the app itself in %LOCALAPPDATA%\SFX Librarian, so the data goes in
+        // the folder named after the app's identifier beside it.
+        None if cfg!(windows) => match app.path().app_local_data_dir() {
+            Ok(dir) => dir,
+            Err(e) => return fail(format!("no folder for the app's data: {e}")),
+        },
+        None => match app.path().local_data_dir() {
             Ok(dir) => dir.join("SFX Librarian"),
-            Err(e) => return fail(format!("no Application Support folder: {e}")),
+            Err(e) => return fail(format!("no folder for the app's data: {e}")),
         },
     };
     let backend = resources.join("backend");
-    let uv = resources.join("bin").join(if apple_silicon() { "uv-aarch64" } else { "uv-x86_64" });
+    let uv = resources.join("bin").join(uv_name());
     let venv = support.join("venv");
-    let python = venv.join("bin/python");
+    let python = python_in(&venv);
     let log_path = support.join("setup.log");
     if let Err(e) = fs::create_dir_all(&support) {
         return fail(format!("could not create {}: {e}", support.display()));
@@ -189,34 +272,45 @@ fn start_packaged(app: &AppHandle) {
     state.say(if done_for.is_empty() { "installing" } else if done_for.trim() != version { "updating" } else { "starting" });
 
     // Quick when nothing changed; after an app update it brings the packages in line with the new version.
-    let log = File::create(&log_path).and_then(|f| Ok((f.try_clone()?, f)));
-    let mut sync = Command::new(&uv);
-    sync.args(["sync", "--frozen", "--no-install-project", "--no-dev", "--project"])
-        .arg(&backend)
-        .env("UV_PROJECT_ENVIRONMENT", &venv)
-        .env("UV_CACHE_DIR", support.join("uv-cache"))
-        .env("UV_PYTHON_INSTALL_DIR", support.join("python"))
-        .env("UV_PYTHON_PREFERENCE", "only-managed")
-        .env("UV_NO_PROGRESS", "1")
-        .stdin(Stdio::null());
-    if let Ok((out, err)) = log {
-        sync.stdout(out).stderr(err);
+    // A slow connection can time a download out part-way. What was fetched is kept, so trying again
+    // carries on from there: the first setup gets a few goes before giving up.
+    let tries = if done_for.is_empty() { 4 } else { 1 };
+    let mut synced = false;
+    for attempt in 0..tries {
+        let log = fs::OpenOptions::new().create(true).write(true).truncate(attempt == 0).append(attempt > 0).open(&log_path);
+        let log = log.and_then(|f| Ok((f.try_clone()?, f)));
+        let mut sync = background(&uv);
+        sync.args(["sync", "--frozen", "--no-install-project", "--no-dev", "--project"])
+            .arg(&backend)
+            .env("UV_PROJECT_ENVIRONMENT", &venv)
+            .env("UV_CACHE_DIR", support.join("uv-cache"))
+            .env("UV_PYTHON_INSTALL_DIR", support.join("python"))
+            .env("UV_PYTHON_PREFERENCE", "only-managed")
+            .env("UV_NO_PROGRESS", "1")
+            .env("UV_HTTP_TIMEOUT", "300")
+            .stdin(Stdio::null());
+        if let Ok((out, err)) = log {
+            sync.stdout(out).stderr(err);
+        }
+        synced = match sync.spawn() {
+            Ok(child) => {
+                if !keep(&state, child) {
+                    return;
+                }
+                match wait_kept(&state) {
+                    Some(ok) => ok,
+                    None => return, // quitting
+                }
+            }
+            Err(e) => {
+                eprintln!("could not run {}: {e}", uv.display());
+                false
+            }
+        };
+        if synced {
+            break;
+        }
     }
-    let synced = match sync.spawn() {
-        Ok(child) => {
-            if !keep(&state, child) {
-                return;
-            }
-            match wait_kept(&state) {
-                Some(ok) => ok,
-                None => return, // quitting
-            }
-        }
-        Err(e) => {
-            eprintln!("could not run {}: {e}", uv.display());
-            false
-        }
-    };
     if !synced && done_for.is_empty() {
         return fail(format!(
             "the first-time setup did not finish. It needs an internet connection; quit and open the app to try again. Details are in {}",
@@ -256,7 +350,7 @@ fn start_backend(app: &AppHandle) {
     if backend_running() {
         if backend_is_someone_elses() {
             app.state::<Backend>().say(
-                "failed: SFX Librarian is open in another user account on this Mac. Quit it there, or log that \
+                "failed: SFX Librarian is open in another user account on this computer. Quit it there, or log that \
                  account out, then open SFX Librarian here again.",
             );
         }
@@ -268,7 +362,7 @@ fn start_backend(app: &AppHandle) {
         return;
     }
     let dir = checkout_dir();
-    match serve(&dir.join(".venv/bin/python"), &dir).spawn() {
+    match serve(&python_in(&dir.join(".venv")), &dir).spawn() {
         Ok(child) => {
             keep(&app.state::<Backend>(), child);
         }
@@ -305,8 +399,7 @@ pub fn run() {
                 state.quitting.store(true, Ordering::SeqCst);
                 let child = state.child.lock().unwrap().take();
                 if let Some(mut child) = child {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop(&mut child);
                 }
             }
         });

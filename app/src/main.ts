@@ -5,11 +5,14 @@ import { initChat } from "./chat";
 import { initSuggest } from "./suggest";
 import { api, type Collection, type Facets, type Library, type Row, type SearchResult } from "./api";
 import { Waveform } from "./waveform";
+import { addKey, baseName, fileManager, isMac } from "./platform";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const inTauri = "__TAURI_INTERNALS__" in window;
 const FAVORITES = 1;
+$("btn-reveal").textContent = `Show in ${fileManager}`;
+if (!isMac) { $("key-add").textContent = "Ctrl"; $("drag-file").textContent = "Drag file to your DAW"; }
 const PAGE = 100;
 
 const els = {
@@ -431,7 +434,7 @@ function openRowMenu(x: number, y: number, i: number) {
     }),
     [`Edit details…${many}`, () => openEdit()],
     ["More like this", () => moreLikeThis(r)],
-    ["Show in Finder", () => void api.reveal(r.id).catch(fail)],
+    [`Show in ${fileManager}`, () => void api.reveal(r.id).catch(fail)],
     ["Copy file path", () => void navigator.clipboard.writeText(r.path).catch(fail)],
   ]);
 }
@@ -484,7 +487,7 @@ async function pollStatus() {
     if (s.embed.running && !sc.running) {
       els.scanStatus.textContent = s.embed.total ? `Listening to sounds: ${s.embed.done.toLocaleString()} / ${s.embed.total.toLocaleString()}` : "Preparing sound matching (the first time downloads a model)…";
     } else if (sc.running) {
-      const where = sc.root ? sc.root.split("/").pop() : "";
+      const where = sc.root ? baseName(sc.root) : "";
       els.scanStatus.textContent = sc.phase === "indexing" ? `Indexing ${where}: ${sc.done.toLocaleString()} / ${sc.total.toLocaleString()}` : `Scanning ${where}…`;
     } else {
       els.scanStatus.textContent = sc.error ? `Scan failed: ${sc.error}`
@@ -512,7 +515,7 @@ const VIDEO_EXTS = new Set(["mov", "mp4", "m4v", "mkv", "webm", "avi", "mxf"]);
 async function dropped(paths: string[]) {
   if (!ready) { toast(NOT_READY); return; }
   const ext = (p: string) => (p.includes(".") ? p.split(".").pop()!.toLowerCase() : "");
-  const base = (p: string) => p.replace(/\/+$/, "").split("/").pop() ?? p;
+  const base = baseName;
   const video = paths.find((p) => VIDEO_EXTS.has(ext(p)));
   const sound = paths.find((p) => SOUND_EXTS.has(ext(p)));
   const others = paths.filter((p) => !VIDEO_EXTS.has(ext(p)) && !SOUND_EXTS.has(ext(p)));
@@ -547,7 +550,7 @@ if (inTauri) {
 $("btn-match").addEventListener("click", async () => {
   try {
     const { path } = await api.pickFile("audio");
-    if (path) setSimilar({ label: `Like: ${path.split("/").pop()}`, run: () => api.similarFile(path) });
+    if (path) setSimilar({ label: `Like: ${baseName(path)}`, run: () => api.similarFile(path) });
   } catch (e) { toast((e as Error).message); }
 });
 const suggestions = initSuggest({
@@ -585,7 +588,7 @@ els.rows.addEventListener("click", (e) => {
   if (!row) return;
   const i = +row.dataset.i!;
   if (t.hasAttribute("data-star")) void toggleFav(i);
-  else select(i, els.auto.checked && !e.metaKey && !e.shiftKey, e.metaKey ? "toggle" : e.shiftKey ? "range" : "one");
+  else select(i, els.auto.checked && !addKey(e) && !e.shiftKey, addKey(e) ? "toggle" : e.shiftKey ? "range" : "one");
 });
 els.rows.addEventListener("contextmenu", (e) => {
   const row = (e.target as HTMLElement).closest<HTMLElement>(".row");

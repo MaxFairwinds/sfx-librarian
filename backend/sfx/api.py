@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import threading
 from contextlib import contextmanager
 
@@ -12,7 +11,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import assistant, audio, config, curate, db, features, ingest, suggest, vectors
+from . import assistant, audio, config, curate, db, desktop, features, ingest, suggest, vectors
 from . import search as searchmod
 
 app = FastAPI(title="SFX Librarian", docs_url="/api-docs")
@@ -134,7 +133,7 @@ class FileQuery(BaseModel):
 
 @app.post("/similar-file")
 def similar_file(r: FileQuery):
-    """Library sounds that sound like an audio file from anywhere on this Mac (it need not be in the library).
+    """Library sounds that sound like an audio file from anywhere on this computer (it need not be in the library).
     A video works too: its sound track is used."""
     path = os.path.realpath(os.path.expanduser(r.path.strip()))
     if not os.path.isfile(path):
@@ -142,7 +141,7 @@ def similar_file(r: FileQuery):
     with conn() as c:
         if not _semantic(c):
             raise HTTPException(409, "The sound-matching model is still loading; try again in a moment."
-                                if qmodel.loading else "Sound matching has not been built yet. Build it in the Libraries dialog.")
+                                if qmodel.loading or vindex.loading else "Sound matching has not been built yet. Build it in the Libraries dialog.")
         try:
             qvec = qmodel.audio(audio.readable(path), None, None)
         except Exception as e:   # not audio, or a format neither libsndfile nor ffmpeg can read
@@ -157,7 +156,7 @@ class Pick(BaseModel):
 
 @app.post("/pick-file")
 def pick_file(body: Pick):
-    """Open the Mac's file picker; returns {"path": ...}, or {"path": null} when the user cancels."""
+    """Open the system's file picker; returns {"path": ...}, or {"path": null} when the user cancels."""
     try:
         return {"path": assistant.pick_file(body.kind)}
     except ValueError as e:
@@ -270,7 +269,7 @@ def export_region(r: Region):
 def reveal(file_id: int):
     with conn() as c:
         path = _on_disk(_file(c, file_id))
-    subprocess.Popen(["open", "-R", path])
+    desktop.reveal(path)
     return {"ok": True}
 
 
@@ -487,9 +486,9 @@ def start_embed(stop: bool = False):
 
 @app.get("/whoami")
 def whoami():
-    """The Mac user this backend runs as. The app asks before using a backend it did not start: one that
+    """The user this backend runs as. The app asks before using a backend it did not start: one that
     belongs to another user account (left open behind fast user switching) is not this user's library."""
-    return {"uid": os.getuid()}
+    return {"user": desktop.user()}
 
 
 @app.get("/status")
@@ -502,7 +501,7 @@ def status():
         measured = features.counts(c)
         waiting = c.execute("SELECT count(*) FROM suggestions WHERE state IN ('new', 'applied')").fetchone()[0]
         _semantic(c)
-    emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading, error=qmodel.error)
+    emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading or vindex.loading, error=qmodel.error)
     # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files; 6: saved chats; 7: chat search, /activity;
     # 8: sort and pitch filters, /similar-file, /pick-file, suggestions).
     return {"api": 8, "files": n, "roots": roots, "scan": _scan, "embed": _embed, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),

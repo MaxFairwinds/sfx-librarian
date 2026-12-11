@@ -1,6 +1,8 @@
 // The backend serves the built UI itself on its own port; from Vite or the Tauri shell we call it cross-origin.
-// (Vite dev server is port 1420; the Tauri window is not http at all.)
-export const API = location.protocol.startsWith("http") && location.port !== "1420" ? "" : "http://127.0.0.1:47810";
+// (Vite dev server is port 1420. The Tauri window's own address is tauri://localhost on macOS and Linux but
+// http://tauri.localhost on Windows, so "is it http" alone does not tell the two apart.)
+const inApp = "__TAURI_INTERNALS__" in window;
+export const API = !inApp && location.protocol.startsWith("http") && location.port !== "1420" ? "" : "http://127.0.0.1:47810";
 
 export interface Row {
   id: number; path: string; name: string; ext: string;
@@ -66,7 +68,7 @@ export const api = {
   peaks: (id: number, signal?: AbortSignal) => req<{ duration: number; peaks: number[] }>(`/file/${id}/peaks`, { signal }),
   dragPath: (id: number) => req<{ path: string }>(`/file/${id}/drag`),
   reveal: (id: number) => req(`/file/${id}/reveal`, json("POST")),
-  /** Library sounds that sound like any audio file on this Mac. */
+  /** Library sounds that sound like any audio file on this computer. */
   similarFile: (path: string) => req<SearchResult>("/similar-file", json("POST", { path, limit: 200 })),
   /** Opens the Mac's file picker; null when cancelled. */
   pickFile: (kind: "audio" | "video" | "folder") => req<{ path: string | null }>("/pick-file", json("POST", { kind })),

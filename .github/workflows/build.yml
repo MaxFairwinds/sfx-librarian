@@ -1,0 +1,56 @@
+# Builds the Windows installer and the Linux AppImage and .deb (app/dist-other.sh). The Mac app is built and
+# notarized on a Mac with app/dist.sh. Nothing is signed here: the update key stays off GitHub, and
+# app/latest-json.sh signs the downloaded results on the Mac before a release.
+name: Build Windows and Linux
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+    branches: [cross-platform]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+          - os: ubuntu-22.04   # an older Linux on purpose: the AppImage then runs on newer ones too
+            name: linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Rust
+        shell: bash
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      - name: Linux libraries
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libssl-dev patchelf file libunwind-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+      - name: Build
+        shell: bash
+        working-directory: app
+        run: |
+          npm ci
+          sh dist-other.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sfx-librarian-${{ matrix.name }}
+          path: app/release/*
+          if-no-files-found: error
