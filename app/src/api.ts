@@ -66,7 +66,7 @@ export const api = {
   peaks: (id: number, signal?: AbortSignal) => req<{ duration: number; peaks: number[] }>(`/file/${id}/peaks`, { signal }),
   dragPath: (id: number) => req<{ path: string }>(`/file/${id}/drag`),
   reveal: (id: number) => req(`/file/${id}/reveal`, json("POST")),
-  /** Library sounds that sound like any audio file on this Mac. */
+  /** Library sounds that sound like any audio file on this computer. */
   similarFile: (path: string) => req<SearchResult>("/similar-file", json("POST", { path, limit: 200 })),
   /** Opens the Mac's file picker; null when cancelled. */
   pickFile: (kind: "audio" | "video" | "folder") => req<{ path: string | null }>("/pick-file", json("POST", { kind })),
