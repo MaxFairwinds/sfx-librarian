@@ -141,7 +141,7 @@ def similar_file(r: FileQuery):
     with conn() as c:
         if not _semantic(c):
             raise HTTPException(409, "The sound-matching model is still loading; try again in a moment."
-                                if qmodel.loading else "Sound matching has not been built yet. Build it in the Libraries dialog.")
+                                if qmodel.loading or vindex.loading else "Sound matching has not been built yet. Build it in the Libraries dialog.")
         try:
             qvec = qmodel.audio(audio.readable(path), None, None)
         except Exception as e:   # not audio, or a format neither libsndfile nor ffmpeg can read
@@ -501,7 +501,7 @@ def status():
         measured = features.counts(c)
         waiting = c.execute("SELECT count(*) FROM suggestions WHERE state IN ('new', 'applied')").fetchone()[0]
         _semantic(c)
-    emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading, error=qmodel.error)
+    emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading or vindex.loading, error=qmodel.error)
     # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files; 6: saved chats; 7: chat search, /activity;
     # 8: sort and pitch filters, /similar-file, /pick-file, suggestions).
     return {"api": 8, "files": n, "roots": roots, "scan": _scan, "embed": _embed, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
