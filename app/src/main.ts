@@ -126,8 +126,15 @@ async function loadMore() {
 const hasFilters = () =>
   !!(els.category.value || els.library.value || els.duration.value || els.channels.value);
 
-function showEmpty(msg: string) {
+/** A message in place of the list; `detail` is a smaller line under it (what the setup is doing right now). */
+function showEmpty(msg: string, detail = "") {
   els.empty.textContent = msg;
+  if (detail) {
+    const line = document.createElement("div");
+    line.className = "detail";
+    line.textContent = detail;
+    els.empty.append(line);
+  }
   els.empty.hidden = false;
 }
 
@@ -493,7 +500,7 @@ async function pollStatus() {
       els.scanStatus.textContent = sc.error ? `Scan failed: ${sc.error}`
         : s.embed.error ? `Sound matching stopped: ${s.embed.error}`
         : em.error ? `Sound matching unavailable: ${em.error}`
-        : em.loading ? "Loading sound-matching model…"
+        : em.loading ? (em.to_read ? `Loading sound matching: ${Math.floor((100 * (em.read ?? 0)) / em.to_read)}%` : "Loading the sound-matching model…")
         // A few files can never be read, so "all" is never quite reached: stay quiet from 99% up.
         : em.embedded > 0 && em.embedded < em.total * 0.99 ? `Sound matching covers ${em.embedded.toLocaleString()} of ${em.total.toLocaleString()} sounds`
         : s.features.measured > 0 && s.features.measured < s.features.total * 0.99 ? `Measured ${s.features.measured.toLocaleString()} of ${s.features.total.toLocaleString()} sounds` : "";
@@ -803,16 +810,23 @@ async function start() {
   audio.volume = +els.vol.value;
   requestAnimationFrame(tick);
   // The Mac app starts the backend itself; wait for it to answer.
+  const began = Date.now();
   for (let i = 0; ; i++) {
     // The downloadable app installs its backend on first launch and says so here. A setup problem comes
     // first: a backend may be answering that is not this user's (the app open in another account).
     const setup = inTauri ? await invoke<string>("setup_state").catch(() => "") : "";
     if (!setup.startsWith("failed: ") && (await pollStatus())) break;
+    // Under the message: what the setup is doing right now (its log's latest line), or how long the start has taken.
+    const working = setup === "installing" || setup === "updating" || setup === "checking";
+    const secs = Math.round((Date.now() - began) / 1000);
+    const detail = working && inTauri ? await invoke<string>("setup_detail").catch(() => "")
+      : setup === "starting" && secs >= 3 ? `${secs} s` : "";
     showEmpty(setup === "installing" ? "Setting up for first use: downloading the search engine (about 1.5 GB). This takes a few minutes and happens once."
       : setup === "updating" ? "Finishing the update: bringing the search engine in line with the new version…"
+      : setup === "checking" ? "Checking the search engine…"
       : setup === "starting" ? (i < 40 ? "Starting the search engine…" : "Starting the search engine. The first start after setup can take a minute or two.")
       : setup.startsWith("failed: ") ? `Setup problem: ${setup.slice(8)}`
-      : i < 40 ? "Starting the search backend…" : "The search backend is not answering on port 47810. Start it with: uv run sfx serve");
+      : i < 40 ? "Starting the search backend…" : "The search backend is not answering on port 47810. Start it with: uv run sfx serve", detail);
     await new Promise((r) => setTimeout(r, 500));
   }
   ready = true;

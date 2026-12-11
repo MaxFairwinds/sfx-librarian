@@ -47,6 +47,7 @@ def _warm():
     (or the assistant's first question) waits a minute or more while a cold disk reads them."""
     try:
         with conn() as c:
+            qmodel.ensure(vectors.active_model(c))   # the model loads while the vectors are read
             _semantic(c)
     except Exception:
         pass  # the first search tries again and reports what is wrong
@@ -501,7 +502,8 @@ def status():
         measured = features.counts(c)
         waiting = c.execute("SELECT count(*) FROM suggestions WHERE state IN ('new', 'applied')").fetchone()[0]
         _semantic(c)
-    emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading or vindex.loading, error=qmodel.error)
+    emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading or vindex.loading, error=qmodel.error,
+               read=vindex.progress[0], to_read=vindex.progress[1])   # vectors read so far, while they load
     # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files; 6: saved chats; 7: chat search, /activity;
     # 8: sort and pitch filters, /similar-file, /pick-file, suggestions).
     return {"api": 8, "files": n, "roots": roots, "scan": _scan, "embed": _embed, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),

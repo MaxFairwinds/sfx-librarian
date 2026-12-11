@@ -38,8 +38,11 @@ struct Backend {
     /// The program this app started and stops on quit: the first-launch install, then the backend.
     child: Mutex<Option<Child>>,
     /// What the UI shows while it waits: "" (nothing to report), "installing" (first-time setup),
-    /// "updating" (packages after an app update), "starting", or "failed: <what to do>".
+    /// "updating" (packages after an app update), "checking" (the packages, on an ordinary start),
+    /// "starting", or "failed: <what to do>".
     setup: Mutex<String>,
+    /// The setup's log, once it is known where that is: its latest line is shown under the message.
+    log: Mutex<Option<PathBuf>>,
     quitting: AtomicBool,
 }
 
@@ -53,6 +56,14 @@ impl Backend {
 #[tauri::command]
 fn setup_state(state: tauri::State<Backend>) -> String {
     state.setup.lock().unwrap().clone()
+}
+
+/// What the setup is doing right now: the latest line of its log ("Downloading torch (120.9MiB)").
+#[tauri::command]
+fn setup_detail(state: tauri::State<Backend>) -> String {
+    let Some(path) = state.log.lock().unwrap().clone() else { return String::new() };
+    let text = fs::read_to_string(path).unwrap_or_default();
+    text.lines().rev().map(str::trim).find(|line| !line.is_empty()).unwrap_or("").chars().take(160).collect()
 }
 
 /// The newer version on the Releases page, if there is one. Only the downloadable build updates itself:
@@ -269,7 +280,8 @@ fn start_packaged(app: &AppHandle) {
     let stamp = support.join("setup-done");
     let version = app.package_info().version.to_string();
     let done_for = fs::read_to_string(&stamp).unwrap_or_default();
-    state.say(if done_for.is_empty() { "installing" } else if done_for.trim() != version { "updating" } else { "starting" });
+    *state.log.lock().unwrap() = Some(log_path.clone());
+    state.say(if done_for.is_empty() { "installing" } else if done_for.trim() != version { "updating" } else { "checking" });
 
     // Quick when nothing changed; after an app update it brings the packages in line with the new version.
     // A slow connection can time a download out part-way. What was fetched is kept, so trying again
@@ -376,7 +388,7 @@ pub fn run() {
         .plugin(tauri_plugin_drag::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Backend::default())
-        .invoke_handler(tauri::generate_handler![setup_state, update_check, update_install])
+        .invoke_handler(tauri::generate_handler![setup_state, setup_detail, update_check, update_install])
         .setup(|app| {
             start_backend(app.handle());
             // For trying an update without a click: SFX_UPDATE_ON_LAUNCH=1 installs a newer version at once.
