@@ -1,6 +1,8 @@
 // The backend serves the built UI itself on its own port; from Vite or the Tauri shell we call it cross-origin.
-// (Vite dev server is port 1420; the Tauri window is not http at all.)
-export const API = location.protocol.startsWith("http") && location.port !== "1420" ? "" : "http://127.0.0.1:47810";
+// (Vite dev server is port 1420. The Tauri window's own address is tauri://localhost on macOS and Linux but
+// http://tauri.localhost on Windows, so "is it http" alone does not tell the two apart.)
+const inApp = "__TAURI_INTERNALS__" in window;
+export const API = !inApp && location.protocol.startsWith("http") && location.port !== "1420" ? "" : "http://127.0.0.1:47810";
 
 export interface Row {
   id: number; path: string; name: string; ext: string;
