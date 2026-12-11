@@ -358,6 +358,43 @@ fn start_packaged(app: &AppHandle) {
     }
 }
 
+/// An AppImage is one file with no installer, so nothing puts the app in the system's list of apps. Run
+/// as one, the app adds itself (an entry in ~/.local/share/applications and its icon), pointing at
+/// wherever the file is now. A .deb brings its own entry and is left alone.
+#[cfg(target_os = "linux")]
+fn register_launcher() {
+    let (Some(appimage), Some(appdir), Some(home)) =
+        (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"), std::env::var_os("HOME"))
+    else {
+        return;
+    };
+    let share = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(home).join(".local/share"));
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=SFX Librarian\nComment=Find sound effects in your libraries\n\
+         Exec=\"{}\"\nIcon=sfx-librarian\nTerminal=false\nCategories=AudioVideo;Audio;\nStartupWMClass=sfx-librarian\n",
+        PathBuf::from(appimage).display()
+    );
+    let file = share.join("applications/sfx-librarian.desktop");
+    if fs::read_to_string(&file).is_ok_and(|have| have == entry) {
+        return;
+    }
+    for size in ["256x256@2", "128x128", "32x32"] {
+        let icon = format!("icons/hicolor/{size}/apps/sfx-librarian.png");
+        let to = share.join(&icon);
+        if let Some(folder) = to.parent() {
+            let _ = fs::create_dir_all(folder);
+            let _ = fs::copy(PathBuf::from(&appdir).join("usr/share").join(&icon), to);
+        }
+    }
+    if let Some(folder) = file.parent() {
+        let _ = fs::create_dir_all(folder);
+        let _ = fs::write(&file, entry);
+    }
+}
+
 fn start_backend(app: &AppHandle) {
     if backend_running() {
         if backend_is_someone_elses() {
@@ -390,6 +427,10 @@ pub fn run() {
         .manage(Backend::default())
         .invoke_handler(tauri::generate_handler![setup_state, setup_detail, update_check, update_install])
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            if DIST {
+                register_launcher();
+            }
             start_backend(app.handle());
             // For trying an update without a click: SFX_UPDATE_ON_LAUNCH=1 installs a newer version at once.
             if DIST && std::env::var_os("SFX_UPDATE_ON_LAUNCH").is_some() {
