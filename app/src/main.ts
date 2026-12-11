@@ -800,9 +800,11 @@ async function start() {
   audio.volume = +els.vol.value;
   requestAnimationFrame(tick);
   // The Mac app starts the backend itself; wait for it to answer.
-  for (let i = 0; !(await pollStatus()); i++) {
-    // The downloadable app installs its backend on first launch and says so here.
+  for (let i = 0; ; i++) {
+    // The downloadable app installs its backend on first launch and says so here. A setup problem comes
+    // first: a backend may be answering that is not this user's (the app open in another account).
     const setup = inTauri ? await invoke<string>("setup_state").catch(() => "") : "";
+    if (!setup.startsWith("failed: ") && (await pollStatus())) break;
     showEmpty(setup === "installing" ? "Setting up for first use: downloading the search engine (about 1.5 GB). This takes a few minutes and happens once."
       : setup.startsWith("failed: ") ? `Setup problem: ${setup.slice(8)}`
       : i < 40 ? "Starting the search backend…" : "The search backend is not answering on port 47810. Start it with: uv run sfx serve");
