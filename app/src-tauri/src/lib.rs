@@ -36,7 +36,8 @@ const CHECKOUT: &str = "";
 struct Backend {
     /// The program this app started and stops on quit: the first-launch install, then the backend.
     child: Mutex<Option<Child>>,
-    /// "" (nothing to report), "installing", or "failed: <what to do>". Shown by the UI while it waits.
+    /// What the UI shows while it waits: "" (nothing to report), "installing" (first-time setup),
+    /// "updating" (packages after an app update), "starting", or "failed: <what to do>".
     setup: Mutex<String>,
     quitting: AtomicBool,
 }
@@ -180,10 +181,12 @@ fn start_packaged(app: &AppHandle) {
     if let Err(e) = fs::create_dir_all(&support) {
         return fail(format!("could not create {}: {e}", support.display()));
     }
-    let first = !python.exists();
-    if first {
-        state.say("installing");
-    }
+    // The stamp is written when a setup has finished, and names the app version it was for. Without it the
+    // setup is still to do, or was cut short (the app quit while downloading) and carries on from there.
+    let stamp = support.join("setup-done");
+    let version = app.package_info().version.to_string();
+    let done_for = fs::read_to_string(&stamp).unwrap_or_default();
+    state.say(if done_for.is_empty() { "installing" } else if done_for.trim() != version { "updating" } else { "starting" });
 
     // Quick when nothing changed; after an app update it brings the packages in line with the new version.
     let log = File::create(&log_path).and_then(|f| Ok((f.try_clone()?, f)));
@@ -214,20 +217,35 @@ fn start_packaged(app: &AppHandle) {
             false
         }
     };
-    if !synced && !python.exists() {
+    if !synced && done_for.is_empty() {
         return fail(format!(
             "the first-time setup did not finish. It needs an internet connection; quit and open the app to try again. Details are in {}",
             log_path.display()
         ));
     }
     // An update that could not be fetched (no connection) still leaves the installed environment usable.
+    if synced {
+        let _ = fs::write(&stamp, &version);
+    }
+    state.say("starting");
 
     let mut cmd = serve(&python, &backend);
     cmd.env("SFX_HOME", support.join("data")).env("PYTHONPYCACHEPREFIX", support.join("pycache"));
+    let backend_log = support.join("backend.log");
+    if let Ok((out, err)) = File::create(&backend_log).and_then(|f| Ok((f.try_clone()?, f))) {
+        cmd.stdout(out).stderr(err);
+    }
     match cmd.spawn() {
         Ok(child) => {
-            if keep(&state, child) {
-                state.say("");
+            if !keep(&state, child) {
+                return;
+            }
+            // It runs until the app quits. If it stops by itself, say so instead of waiting for ever.
+            if wait_kept(&state).is_some() && !state.quitting.load(Ordering::SeqCst) {
+                fail(format!(
+                    "the search engine stopped unexpectedly. Quit SFX Librarian and open it again. Details are in {}",
+                    backend_log.display()
+                ));
             }
         }
         Err(e) => fail(format!("could not start the search backend: {e}")),
