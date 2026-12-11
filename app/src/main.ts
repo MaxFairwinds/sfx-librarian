@@ -5,7 +5,7 @@ import { initChat } from "./chat";
 import { initSuggest } from "./suggest";
 import { api, type Collection, type Facets, type Library, type Row, type SearchResult } from "./api";
 import { Waveform } from "./waveform";
-import { addKey, baseName, fileManager, isMac } from "./platform";
+import { addKey, baseName, fileManager, isLinux, isMac, isWindows } from "./platform";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -13,6 +13,7 @@ const inTauri = "__TAURI_INTERNALS__" in window;
 const FAVORITES = 1;
 $("btn-reveal").textContent = `Show in ${fileManager}`;
 if (!isMac) { $("key-add").textContent = "Ctrl"; $("drag-file").textContent = "Drag file to your DAW"; }
+if (isLinux && inTauri) { $("c-mono").parentElement!.hidden = true; $("key-mono").hidden = true; }
 const PAGE = 100;
 
 const els = {
@@ -126,8 +127,19 @@ async function loadMore() {
 const hasFilters = () =>
   !!(els.category.value || els.library.value || els.duration.value || els.channels.value);
 
-function showEmpty(msg: string) {
+/** Show a sound's file in the file manager. On Windows the window asks Explorer itself, so it opens in front. */
+const revealRow = (r: Row): Promise<unknown> =>
+  inTauri && isWindows ? invoke("reveal", { path: r.path }) : api.reveal(r.id);
+
+/** A message in place of the list; `detail` is a smaller line under it (what the setup is doing right now). */
+function showEmpty(msg: string, detail = "") {
   els.empty.textContent = msg;
+  if (detail) {
+    const line = document.createElement("div");
+    line.className = "detail";
+    line.textContent = detail;
+    els.empty.append(line);
+  }
   els.empty.hidden = false;
 }
 
@@ -195,6 +207,9 @@ let prefetchTimer = 0;
 function ensureGraph() {
   // Built on first playback (browsers need a user gesture). The gain node's channel count does the mono fold-down.
   if (actx) { void actx.resume(); return; }
+  // On Linux, sound sent through this graph comes out a second or more late, so the playhead runs ahead of
+  // what is heard. There the player is left to play by itself, and the Mono switch is not offered.
+  if (isLinux && inTauri) return;
   try {
     actx = new AudioContext();
     monoNode = actx.createGain();
@@ -434,7 +449,7 @@ function openRowMenu(x: number, y: number, i: number) {
     }),
     [`Edit details…${many}`, () => openEdit()],
     ["More like this", () => moreLikeThis(r)],
-    [`Show in ${fileManager}`, () => void api.reveal(r.id).catch(fail)],
+    [`Show in ${fileManager}`, () => void revealRow(r).catch(fail)],
     ["Copy file path", () => void navigator.clipboard.writeText(r.path).catch(fail)],
   ]);
 }
@@ -493,7 +508,7 @@ async function pollStatus() {
       els.scanStatus.textContent = sc.error ? `Scan failed: ${sc.error}`
         : s.embed.error ? `Sound matching stopped: ${s.embed.error}`
         : em.error ? `Sound matching unavailable: ${em.error}`
-        : em.loading ? "Loading sound-matching model…"
+        : em.loading ? (em.to_read ? `Loading sound matching: ${Math.floor((100 * (em.read ?? 0)) / em.to_read)}%` : "Loading the sound-matching model…")
         // A few files can never be read, so "all" is never quite reached: stay quiet from 99% up.
         : em.embedded > 0 && em.embedded < em.total * 0.99 ? `Sound matching covers ${em.embedded.toLocaleString()} of ${em.total.toLocaleString()} sounds`
         : s.features.measured > 0 && s.features.measured < s.features.total * 0.99 ? `Measured ${s.features.measured.toLocaleString()} of ${s.features.total.toLocaleString()} sounds` : "";
@@ -719,7 +734,7 @@ els.mono.addEventListener("change", () => { if (monoNode) monoNode.channelCount 
 els.vol.addEventListener("input", () => (audio.volume = +els.vol.value));
 els.rate.addEventListener("input", applyRate);
 els.rate.addEventListener("dblclick", () => { els.rate.value = "1"; applyRate(); });
-els.reveal.addEventListener("click", () => { if (current) void api.reveal(current.id).catch((e) => toast(e.message)); });
+els.reveal.addEventListener("click", () => { if (current) void revealRow(current).catch((e) => toast(e.message)); });
 
 $("btn-libraries").addEventListener("click", () => {
   renderLibraries();
@@ -774,7 +789,7 @@ document.addEventListener("keydown", (e) => {
   else if (k === "a") { e.preventDefault(); chat.open(); }
   else if (k === "s") { if (results[sel]) moreLikeThis(results[sel]); }
   else if (k === "l") { els.loop.checked = !els.loop.checked; audio.loop = els.loop.checked; }
-  else if (k === "m") { els.mono.checked = !els.mono.checked; els.mono.dispatchEvent(new Event("change")); }
+  else if (k === "m" && !els.mono.parentElement!.hidden) { els.mono.checked = !els.mono.checked; els.mono.dispatchEvent(new Event("change")); }
 });
 
 // ---------------------------------------------------------------- start
@@ -803,16 +818,23 @@ async function start() {
   audio.volume = +els.vol.value;
   requestAnimationFrame(tick);
   // The Mac app starts the backend itself; wait for it to answer.
+  const began = Date.now();
   for (let i = 0; ; i++) {
     // The downloadable app installs its backend on first launch and says so here. A setup problem comes
     // first: a backend may be answering that is not this user's (the app open in another account).
     const setup = inTauri ? await invoke<string>("setup_state").catch(() => "") : "";
     if (!setup.startsWith("failed: ") && (await pollStatus())) break;
+    // Under the message: what the setup is doing right now (its log's latest line), or how long the start has taken.
+    const working = setup === "installing" || setup === "updating" || setup === "checking";
+    const secs = Math.round((Date.now() - began) / 1000);
+    const detail = working && inTauri ? await invoke<string>("setup_detail").catch(() => "")
+      : setup === "starting" && secs >= 3 ? `${secs} s` : "";
     showEmpty(setup === "installing" ? "Setting up for first use: downloading the search engine (about 1.5 GB). This takes a few minutes and happens once."
       : setup === "updating" ? "Finishing the update: bringing the search engine in line with the new version…"
+      : setup === "checking" ? "Checking the search engine…"
       : setup === "starting" ? (i < 40 ? "Starting the search engine…" : "Starting the search engine. The first start after setup can take a minute or two.")
       : setup.startsWith("failed: ") ? `Setup problem: ${setup.slice(8)}`
-      : i < 40 ? "Starting the search backend…" : "The search backend is not answering on port 47810. Start it with: uv run sfx serve");
+      : i < 40 ? "Starting the search backend…" : "The search backend is not answering on port 47810. Start it with: uv run sfx serve", detail);
     await new Promise((r) => setTimeout(r, 500));
   }
   ready = true;

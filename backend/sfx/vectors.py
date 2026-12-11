@@ -255,6 +255,7 @@ class VectorIndex:
         self.seg_start = np.zeros(0, dtype=np.float32)
         self.segs = np.zeros((0, 1), dtype=np.float32)
         self.checked = 0.0
+        self.progress = (0, 0)                        # vectors read so far and in all, while loading
 
     def refresh(self, conn: sqlite3.Connection, force: bool = False) -> None:
         if not force and time.time() - self.checked < 5:
@@ -272,8 +273,11 @@ class VectorIndex:
             if stamp == self.stamp:
                 return
             ids, vecs, sfile, sstart, svecs = [], [], [], [], []
-            for file_id, start, blob in conn.execute(
-                    "SELECT file_id, seg_start, vec FROM embeddings WHERE model = ? ORDER BY file_id, seg_start", (model,)):
+            self.progress = (0, stamp[1])
+            for n, (file_id, start, blob) in enumerate(conn.execute(
+                    "SELECT file_id, seg_start, vec FROM embeddings WHERE model = ? ORDER BY file_id, seg_start", (model,))):
+                if n % 2000 == 0:
+                    self.progress = (n, stamp[1])
                 v = np.frombuffer(blob, dtype=np.float32)
                 if start == FILE_VEC:
                     ids.append(file_id); vecs.append(v)
@@ -289,6 +293,7 @@ class VectorIndex:
             self.segs = np.stack([svecs[i] for i in keep]) if keep else np.zeros((0, dim), dtype=np.float32)
             self.model, self.stamp = model, stamp
         finally:
+            self.progress = (0, 0)
             self.lock.release()
 
     @property

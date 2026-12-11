@@ -38,7 +38,7 @@ export interface Facets {
   sample_rates: { v: number; n: number }[]; collections: Collection[];
 }
 export interface Status {
-  embeddings: { model: string | null; embedded: number; total: number; ready: boolean; loading: boolean; error: string | null };
+  embeddings: { model: string | null; embedded: number; total: number; ready: boolean; loading: boolean; error: string | null; read?: number; to_read?: number };
   files: number; roots: { id: number; path: string; source: string }[]; drag_icon: string;
   features: { measured: number; total: number }; suggestions: number;
   scan: { running: boolean; phase: string | null; root: string | null; done: number; total: number; error: string | null };

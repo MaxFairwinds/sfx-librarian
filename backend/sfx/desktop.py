@@ -62,9 +62,12 @@ def _mac_pick(kind: str) -> str | None:
 
 
 def _windows_pick(kind: str) -> str | None:
-    # An invisible always-on-top window owns the dialog, so it opens in front of the app and not behind it.
+    # An always-on-top window owns the dialog, so it opens in front of the app and not behind it. The owner
+    # has to be shown for that to count; it is one invisible dot in the middle of the screen.
     head = ("Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding = [Text.Encoding]::UTF8; "
-            "$top = New-Object System.Windows.Forms.Form -Property @{TopMost = $true}; ")
+            "$top = New-Object System.Windows.Forms.Form -Property @{TopMost = $true; ShowInTaskbar = $false; "
+            "FormBorderStyle = 'None'; StartPosition = 'CenterScreen'; Width = 1; Height = 1; Opacity = 0}; "
+            "$top.Show(); $top.Activate(); ")
     title = PROMPTS[kind]
     if kind == "folder":
         body = (f"$d = New-Object System.Windows.Forms.FolderBrowserDialog -Property @{{Description = '{title}'}}; "

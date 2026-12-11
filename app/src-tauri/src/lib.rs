@@ -38,8 +38,11 @@ struct Backend {
     /// The program this app started and stops on quit: the first-launch install, then the backend.
     child: Mutex<Option<Child>>,
     /// What the UI shows while it waits: "" (nothing to report), "installing" (first-time setup),
-    /// "updating" (packages after an app update), "starting", or "failed: <what to do>".
+    /// "updating" (packages after an app update), "checking" (the packages, on an ordinary start),
+    /// "starting", or "failed: <what to do>".
     setup: Mutex<String>,
+    /// The setup's log, once it is known where that is: its latest line is shown under the message.
+    log: Mutex<Option<PathBuf>>,
     quitting: AtomicBool,
 }
 
@@ -53,6 +56,14 @@ impl Backend {
 #[tauri::command]
 fn setup_state(state: tauri::State<Backend>) -> String {
     state.setup.lock().unwrap().clone()
+}
+
+/// What the setup is doing right now: the latest line of its log ("Downloading torch (120.9MiB)").
+#[tauri::command]
+fn setup_detail(state: tauri::State<Backend>) -> String {
+    let Some(path) = state.log.lock().unwrap().clone() else { return String::new() };
+    let text = fs::read_to_string(path).unwrap_or_default();
+    text.lines().rev().map(str::trim).find(|line| !line.is_empty()).unwrap_or("").chars().take(160).collect()
 }
 
 /// The newer version on the Releases page, if there is one. Only the downloadable build updates itself:
@@ -80,7 +91,31 @@ async fn update_install(app: AppHandle) -> Result<(), String> {
         return Err("This is already the newest version.".into());
     };
     update.download_and_install(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
+    // An AppImage is reopened by hand: started again from inside the running one, it would inherit the old
+    // one's library paths, which no longer exist once this app has quit. The short wait lets the backend stop.
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        let mut again = background(Path::new("sh"));
+        again.args(["-c", "sleep 2; exec \"$0\""]).arg(appimage);
+        again.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        again.spawn().map_err(|e| format!("The update is installed, but the app could not reopen itself: {e}"))?;
+        app.exit(0);
+        return Ok(());
+    }
     app.restart() // quits the usual way first, which stops the backend
+}
+
+/// Show a file in Explorer. On Windows the window does it itself: Explorer opened by the backend, a
+/// program with no window of its own, comes up behind the app.
+#[tauri::command]
+fn reveal(path: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("explorer").raw_arg(format!("/select,\"{path}\"")).spawn().map_err(|e| e.to_string())?;
+    }
+    let _ = path;
+    Ok(())
 }
 
 /// Only the downloadable build updates itself, and on Linux only the AppImage: a .deb belongs to the
@@ -269,7 +304,8 @@ fn start_packaged(app: &AppHandle) {
     let stamp = support.join("setup-done");
     let version = app.package_info().version.to_string();
     let done_for = fs::read_to_string(&stamp).unwrap_or_default();
-    state.say(if done_for.is_empty() { "installing" } else if done_for.trim() != version { "updating" } else { "starting" });
+    *state.log.lock().unwrap() = Some(log_path.clone());
+    state.say(if done_for.is_empty() { "installing" } else if done_for.trim() != version { "updating" } else { "checking" });
 
     // Quick when nothing changed; after an app update it brings the packages in line with the new version.
     // A slow connection can time a download out part-way. What was fetched is kept, so trying again
@@ -346,6 +382,43 @@ fn start_packaged(app: &AppHandle) {
     }
 }
 
+/// An AppImage is one file with no installer, so nothing puts the app in the system's list of apps. Run
+/// as one, the app adds itself (an entry in ~/.local/share/applications and its icon), pointing at
+/// wherever the file is now. A .deb brings its own entry and is left alone.
+#[cfg(target_os = "linux")]
+fn register_launcher() {
+    let (Some(appimage), Some(appdir), Some(home)) =
+        (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"), std::env::var_os("HOME"))
+    else {
+        return;
+    };
+    let share = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(home).join(".local/share"));
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=SFX Librarian\nComment=Find sound effects in your libraries\n\
+         Exec=\"{}\"\nIcon=sfx-librarian\nTerminal=false\nCategories=AudioVideo;Audio;\nStartupWMClass=sfx-librarian\n",
+        PathBuf::from(appimage).display()
+    );
+    let file = share.join("applications/sfx-librarian.desktop");
+    if fs::read_to_string(&file).is_ok_and(|have| have == entry) {
+        return;
+    }
+    for size in ["256x256@2", "128x128", "32x32"] {
+        let icon = format!("icons/hicolor/{size}/apps/sfx-librarian.png");
+        let to = share.join(&icon);
+        if let Some(folder) = to.parent() {
+            let _ = fs::create_dir_all(folder);
+            let _ = fs::copy(PathBuf::from(&appdir).join("usr/share").join(&icon), to);
+        }
+    }
+    if let Some(folder) = file.parent() {
+        let _ = fs::create_dir_all(folder);
+        let _ = fs::write(&file, entry);
+    }
+}
+
 fn start_backend(app: &AppHandle) {
     if backend_running() {
         if backend_is_someone_elses() {
@@ -376,8 +449,12 @@ pub fn run() {
         .plugin(tauri_plugin_drag::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Backend::default())
-        .invoke_handler(tauri::generate_handler![setup_state, update_check, update_install])
+        .invoke_handler(tauri::generate_handler![setup_state, setup_detail, update_check, update_install, reveal])
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            if DIST {
+                register_launcher();
+            }
             start_backend(app.handle());
             // For trying an update without a click: SFX_UPDATE_ON_LAUNCH=1 installs a newer version at once.
             if DIST && std::env::var_os("SFX_UPDATE_ON_LAUNCH").is_some() {
