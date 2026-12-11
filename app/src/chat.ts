@@ -160,7 +160,11 @@ export function initChat(hooks: ChatHooks) {
       if (pinned) log.scrollTop = log.scrollHeight;
     };
     try {
-      const r = await post("/chat", { message, selected: hooks.selected(), chat_id: chatId });
+      let r = await post("/chat", { message, selected: hooks.selected(), chat_id: chatId });
+      if (r.status === 404 && chatId !== null) {   // the remembered chat was deleted, or belongs to another index: start a new one
+        setChat(null);
+        r = await post("/chat", { message, selected: hooks.selected(), chat_id: null });
+      }
       if (r.status === 401) { fail((await r.json()).detail); known = false; allow(false); }
       else if (!r.ok || !r.body) throw new Error((await r.json().catch(() => null))?.detail ?? r.statusText);
       else {
