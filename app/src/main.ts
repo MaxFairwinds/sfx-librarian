@@ -818,6 +818,9 @@ async function start() {
   audio.volume = +els.vol.value;
   requestAnimationFrame(tick);
   // The Mac app starts the backend itself; wait for it to answer.
+  // Asked for before the backend is up: an update must be within reach even when the start is slow or stuck.
+  void checkForUpdate();
+  setInterval(checkForUpdate, 6 * 3600 * 1000);
   const began = Date.now();
   for (let i = 0; ; i++) {
     // The downloadable app installs its backend on first launch and says so here. A setup problem comes
@@ -843,7 +846,5 @@ async function start() {
   await runSearch();
   els.q.focus();
   setInterval(pollStatus, 2000);
-  void checkForUpdate();
-  setInterval(checkForUpdate, 6 * 3600 * 1000);
 }
 void start();

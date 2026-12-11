@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from contextlib import contextmanager
 
 from fastapi import FastAPI, HTTPException, Request
@@ -492,22 +493,50 @@ def whoami():
     return {"user": desktop.user()}
 
 
+# The counts /status reports walk large tables. On a disk that has just been started, with the vectors being
+# read at the same time, that can take a minute, and the window asks for /status twice a second. So the counts
+# are taken in the background and /status answers at once with the latest ones (zeros until the first are in).
+_counts = {"files": 0, "roots": [], "emb": {"model": None, "embedded": 0, "total": 0},
+           "features": {"measured": 0, "total": 0}, "suggestions": 0, "counted": False}
+_counting = threading.Lock()
+_counted_at = 0.0
+
+
+def _count():
+    global _counted_at
+    try:
+        with conn() as c:
+            fresh = {
+                "files": c.execute("SELECT count(*) FROM files WHERE missing = 0").fetchone()[0],
+                "roots": [dict(r) for r in c.execute(
+                    "SELECT r.id, r.path, s.name AS source FROM roots r JOIN sources s ON s.id = r.source_id ORDER BY r.path")],
+                "emb": vectors.counts(c),
+                "features": features.counts(c),
+                "suggestions": c.execute("SELECT count(*) FROM suggestions WHERE state IN ('new', 'applied')").fetchone()[0],
+                "counted": True,
+            }
+        _counts.update(fresh)
+    except Exception:
+        pass   # the next round tries again
+    finally:
+        _counted_at = time.monotonic()
+        _counting.release()
+
+
 @app.get("/status")
 def status():
+    if time.monotonic() - _counted_at > (2 if _counts["counted"] else 0.5) and _counting.acquire(blocking=False):
+        threading.Thread(target=_count, daemon=True).start()
+    n, roots, emb, measured, waiting = (_counts["files"], _counts["roots"], dict(_counts["emb"]),
+                                        _counts["features"], _counts["suggestions"])
     with conn() as c:
-        n = c.execute("SELECT count(*) FROM files WHERE missing = 0").fetchone()[0]
-        roots = [dict(r) for r in c.execute(
-            "SELECT r.id, r.path, s.name AS source FROM roots r JOIN sources s ON s.id = r.source_id ORDER BY r.path")]
-        emb = vectors.counts(c)
-        measured = features.counts(c)
-        waiting = c.execute("SELECT count(*) FROM suggestions WHERE state IN ('new', 'applied')").fetchone()[0]
         _semantic(c)
     emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading or vindex.loading, error=qmodel.error,
                read=vindex.progress[0], to_read=vindex.progress[1])   # vectors read so far, while they load
     # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files; 6: saved chats; 7: chat search, /activity;
     # 8: sort and pitch filters, /similar-file, /pick-file, suggestions).
     return {"api": 8, "files": n, "roots": roots, "scan": _scan, "embed": _embed, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
-            "embeddings": emb, "features": measured, "suggestions": waiting}
+            "embeddings": emb, "features": measured, "suggestions": waiting, "counted": _counts["counted"]}
 
 
 # --- suggested details ----------------------------------------------------------

@@ -274,8 +274,10 @@ class VectorIndex:
                 return
             ids, vecs, sfile, sstart, svecs = [], [], [], [], []
             self.progress = (0, stamp[1])
+            # Read in the order the table is stored, then put in order here. Asking the database for them in
+            # order makes it hop about the file, which on a spinning disk takes minutes instead of seconds.
             for n, (file_id, start, blob) in enumerate(conn.execute(
-                    "SELECT file_id, seg_start, vec FROM embeddings WHERE model = ? ORDER BY file_id, seg_start", (model,))):
+                    "SELECT file_id, seg_start, vec FROM embeddings NOT INDEXED WHERE model = ?", (model,))):
                 if n % 2000 == 0:
                     self.progress = (n, stamp[1])
                 v = np.frombuffer(blob, dtype=np.float32)
@@ -283,6 +285,10 @@ class VectorIndex:
                     ids.append(file_id); vecs.append(v)
                 else:
                     sfile.append(file_id); sstart.append(start); svecs.append(v)
+            order = sorted(range(len(ids)), key=ids.__getitem__)
+            ids, vecs = [ids[i] for i in order], [vecs[i] for i in order]
+            order = sorted(range(len(sfile)), key=lambda i: (sfile[i], sstart[i]))
+            sfile, sstart, svecs = [sfile[i] for i in order], [sstart[i] for i in order], [svecs[i] for i in order]
             dim = len(vecs[0]) if vecs else 1
             self.ids = np.array(ids, dtype=np.int64)
             self.files = np.stack(vecs) if vecs else np.zeros((0, dim), dtype=np.float32)

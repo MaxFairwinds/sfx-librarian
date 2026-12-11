@@ -64,7 +64,12 @@ class Api:
 
     def wait_for_model(self, log) -> bool:
         """True when search by meaning is available. Waits while the model loads."""
-        emb = self.get("/status").get("embeddings") or {}
+        for _ in range(240):   # the counts come in shortly after the API starts
+            status = self.get("/status")
+            if status.get("counted", True):
+                break
+            time.sleep(0.5)
+        emb = status.get("embeddings") or {}
         if not emb.get("embedded"):
             return False
         self.get("/search", q="warm up", limit=1)   # the first search by meaning starts loading the model
