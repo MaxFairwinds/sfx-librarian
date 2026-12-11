@@ -5,7 +5,7 @@ import { initChat } from "./chat";
 import { initSuggest } from "./suggest";
 import { api, type Collection, type Facets, type Library, type Row, type SearchResult } from "./api";
 import { Waveform } from "./waveform";
-import { addKey, baseName, fileManager, isMac } from "./platform";
+import { addKey, baseName, fileManager, isMac, isWindows } from "./platform";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -125,6 +125,10 @@ async function loadMore() {
 
 const hasFilters = () =>
   !!(els.category.value || els.library.value || els.duration.value || els.channels.value);
+
+/** Show a sound's file in the file manager. On Windows the window asks Explorer itself, so it opens in front. */
+const revealRow = (r: Row): Promise<unknown> =>
+  inTauri && isWindows ? invoke("reveal", { path: r.path }) : api.reveal(r.id);
 
 /** A message in place of the list; `detail` is a smaller line under it (what the setup is doing right now). */
 function showEmpty(msg: string, detail = "") {
@@ -441,7 +445,7 @@ function openRowMenu(x: number, y: number, i: number) {
     }),
     [`Edit details…${many}`, () => openEdit()],
     ["More like this", () => moreLikeThis(r)],
-    [`Show in ${fileManager}`, () => void api.reveal(r.id).catch(fail)],
+    [`Show in ${fileManager}`, () => void revealRow(r).catch(fail)],
     ["Copy file path", () => void navigator.clipboard.writeText(r.path).catch(fail)],
   ]);
 }
@@ -726,7 +730,7 @@ els.mono.addEventListener("change", () => { if (monoNode) monoNode.channelCount 
 els.vol.addEventListener("input", () => (audio.volume = +els.vol.value));
 els.rate.addEventListener("input", applyRate);
 els.rate.addEventListener("dblclick", () => { els.rate.value = "1"; applyRate(); });
-els.reveal.addEventListener("click", () => { if (current) void api.reveal(current.id).catch((e) => toast(e.message)); });
+els.reveal.addEventListener("click", () => { if (current) void revealRow(current).catch((e) => toast(e.message)); });
 
 $("btn-libraries").addEventListener("click", () => {
   renderLibraries();

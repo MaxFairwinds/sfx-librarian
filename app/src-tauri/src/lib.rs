@@ -91,7 +91,31 @@ async fn update_install(app: AppHandle) -> Result<(), String> {
         return Err("This is already the newest version.".into());
     };
     update.download_and_install(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
+    // An AppImage is reopened by hand: started again from inside the running one, it would inherit the old
+    // one's library paths, which no longer exist once this app has quit. The short wait lets the backend stop.
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        let mut again = background(Path::new("sh"));
+        again.args(["-c", "sleep 2; exec \"$0\""]).arg(appimage);
+        again.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        again.spawn().map_err(|e| format!("The update is installed, but the app could not reopen itself: {e}"))?;
+        app.exit(0);
+        return Ok(());
+    }
     app.restart() // quits the usual way first, which stops the backend
+}
+
+/// Show a file in Explorer. On Windows the window does it itself: Explorer opened by the backend, a
+/// program with no window of its own, comes up behind the app.
+#[tauri::command]
+fn reveal(path: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("explorer").raw_arg(format!("/select,\"{path}\"")).spawn().map_err(|e| e.to_string())?;
+    }
+    let _ = path;
+    Ok(())
 }
 
 /// Only the downloadable build updates itself, and on Linux only the AppImage: a .deb belongs to the
@@ -425,7 +449,7 @@ pub fn run() {
         .plugin(tauri_plugin_drag::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Backend::default())
-        .invoke_handler(tauri::generate_handler![setup_state, setup_detail, update_check, update_install])
+        .invoke_handler(tauri::generate_handler![setup_state, setup_detail, update_check, update_install, reveal])
         .setup(|app| {
             #[cfg(target_os = "linux")]
             if DIST {
