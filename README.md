@@ -64,7 +64,7 @@ This builds the shell for both processor types and puts the backend's source and
 
 ### Windows and Linux builds
 
-`app/dist-other.sh` builds the Windows installer and the Linux AppImage and `.deb` the same way: the backend's source and `uv` inside the app, Python and the packages downloaded on first launch into `%LOCALAPPDATA%\SFX Librarian` or `~/.local/share/SFX Librarian`. It runs on the system it builds for (Git Bash on Windows). The GitHub build "Build Windows and Linux" runs it for a `v*` tag, or by hand from the Actions page, and keeps the results as downloadable artifacts.
+`app/dist-other.sh` builds the Windows installer and the Linux AppImage and `.deb` the same way: the backend's source and `uv` inside the app, Python and the packages downloaded on first launch into `%LOCALAPPDATA%\io.github.maxfairwinds.sfx-librarian` or `~/.local/share/SFX Librarian`. It runs on the system it builds for (Git Bash on Windows). The GitHub build "Build Windows and Linux" runs it for a `v*` tag, or by hand from the Actions page, and keeps the results as downloadable artifacts.
 
 The Windows installer is not signed with a Microsoft certificate. Windows shows "Windows protected your PC" when it is run: click More info, then Run anyway. A PC with Smart App Control turned on refuses it outright.
 

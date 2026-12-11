@@ -5,7 +5,7 @@
 //! - built from a checkout (`npm run app`): the checkout's `backend/.venv`, as set up with `uv sync`;
 //! - the downloadable build (`sh dist.sh`): the backend's source and the `uv` program are inside the app.
 //!   On first launch `uv` downloads Python and the backend's packages into the app's support folder
-//!   (`~/Library/Application Support/SFX Librarian` on macOS, `%LOCALAPPDATA%\SFX Librarian` on Windows,
+//!   (`~/Library/Application Support/SFX Librarian` on macOS, `%LOCALAPPDATA%\io.github.maxfairwinds.sfx-librarian` on Windows,
 //!   `~/.local/share/SFX Librarian` on Linux), where the index and chats are kept too.
 
 use std::fs::{self, File};
@@ -227,6 +227,12 @@ fn start_packaged(app: &AppHandle) {
     let Ok(resources) = app.path().resource_dir().map(plain) else { return fail("the app's own files were not found".into()) };
     let support = match std::env::var_os("SFX_SUPPORT_DIR") {
         Some(dir) => PathBuf::from(dir),
+        // On Windows the installer puts the app itself in %LOCALAPPDATA%\SFX Librarian, so the data goes in
+        // the folder named after the app's identifier beside it.
+        None if cfg!(windows) => match app.path().app_local_data_dir() {
+            Ok(dir) => dir,
+            Err(e) => return fail(format!("no folder for the app's data: {e}")),
+        },
         None => match app.path().local_data_dir() {
             Ok(dir) => dir.join("SFX Librarian"),
             Err(e) => return fail(format!("no folder for the app's data: {e}")),
