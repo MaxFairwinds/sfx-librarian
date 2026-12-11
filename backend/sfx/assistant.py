@@ -2,9 +2,9 @@
 as its tools.
 
 The SDK runs the Claude Code program that ships inside the `claude-agent-sdk` package, and that program signs in
-the way Claude Code does on this Mac (the claude.ai subscription login), so no API key is involved. Claude gets no
+the way Claude Code does on this computer (the claude.ai subscription login), so no API key is involved. Claude gets no
 file, shell or web tools here: only the functions in `_tools` below. Two of them reach past the index: choose_video
-opens the Mac's file picker, and spot_video reads the chosen video and writes the spotting output folder.
+opens the system's file picker, and spot_video reads the chosen video and writes the spotting output folder.
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import config, features, search
+from . import config, desktop, features, search
 
 MODEL = os.environ.get("SFX_ASSISTANT_MODEL", "claude-haiku-5-5")
 MAX_SHOWN = 200
@@ -213,7 +213,7 @@ def _my_activity(a: dict) -> str:
     order = sorted(by_file, key=lambda i: ("dragged" in by_file[i], max(v[1] for v in by_file[i].values())), reverse=True)
     order = order[:max(1, min(int(a.get("limit") or 20), 60))]
     rows = {r["id"]: r for r in _rows(order)}
-    day = lambda t: time.strftime("%b %-d", time.localtime(t))
+    day = lambda t: f"{time.strftime('%b', time.localtime(t))} {time.localtime(t).tm_mday}"   # no %-d on Windows
     words = {"dragged": "dragged into their DAW", "played": "listened to"}
     lines = []
     for i in order:
@@ -234,27 +234,9 @@ class _Stopped(Exception):
 
 
 def pick_file(kind: str) -> str | None:
-    """Open the Mac's file picker for a video, an audio file, or a folder of sounds. Blocks until the user picks;
-    None if they cancel."""
-    if kind == "folder":
-        choose = 'choose folder with prompt "Choose a folder of sound effects to add as a library"'
-    else:
-        prompt, types = {"video": ("Choose the video to spot", '{"public.movie"}'),
-                         "audio": ("Choose a sound to match", '{"public.audio", "public.movie"}')}[
-            kind if kind in ("video", "audio") else "audio"]
-        choose = f'choose file with prompt "{prompt}" of type {types}'
-    script = ('tell application "System Events"\nactivate\n'
-              f'set f to {choose}\n'
-              'end tell\nreturn POSIX path of f')
-    try:
-        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=600)
-    except subprocess.TimeoutExpired:
-        raise ValueError("Nobody chose a file within ten minutes.")
-    if r.returncode != 0:
-        if "-128" in r.stderr:
-            return None
-        raise ValueError(f"The file picker could not be opened: {r.stderr.strip()[:200]}")
-    return r.stdout.strip()
+    """Open the system's file picker for a video, an audio file, or a folder of sounds. Blocks until the user
+    picks; None if they cancel."""
+    return desktop.pick_file(kind)
 
 
 def _choose_file(a: dict) -> str:
@@ -638,7 +620,7 @@ class Conversation:
 def _explain(message: str) -> str:
     low = message.lower()
     if "log in" in low or "login" in low or "authenticat" in low or "api key" in low:
-        return (f"{message} Claude is not signed in on this Mac. Click Sign in to Claude below, sign in with "
+        return (f"{message} Claude is not signed in on this computer. Click Sign in to Claude below, sign in with "
                 "your Claude account in the browser, then ask again.").strip()
     return message
 
@@ -649,7 +631,7 @@ def cli_path() -> str:
     from pathlib import Path
     found = sorted(Path(claude_agent_sdk.__file__).parent.glob("_bundled/claude*"))
     if not found:
-        raise FileNotFoundError("claude-agent-sdk has no bundled Claude Code program on this Mac; "
+        raise FileNotFoundError("claude-agent-sdk has no bundled Claude Code program on this computer; "
                                 "install Claude Code and run `claude auth login` instead")
     return str(found[0])
 
@@ -670,7 +652,7 @@ _account_seen: tuple[float, dict] | None = None
 
 
 def account_now(fresh: bool = False) -> dict:
-    """Whether Claude can be reached from this Mac, and how: an API key in the environment, or the Claude
+    """Whether Claude can be reached from this computer, and how: an API key in the environment, or the Claude
     account signed in here. Says nothing about who the account belongs to. Asking Claude Code takes a
     second or more, so a "signed in" answer is reused for a minute; "not signed in" is always asked again,
     so the app notices a sign-in straight away."""
@@ -691,7 +673,7 @@ def account_now(fresh: bool = False) -> dict:
     return found
 
 
-NOT_SIGNED_IN = "Claude is not signed in on this Mac. Click Sign in to Claude below, then ask again."
+NOT_SIGNED_IN = "Claude is not signed in on this computer. Click Sign in to Claude below, then ask again."
 
 
 @router.get("/assistant/account")
@@ -701,22 +683,19 @@ def account():
 
 @router.post("/assistant/sign-in")
 def sign_in():
-    """Open a Terminal window running Claude's own sign-in, which opens the browser. The app never sees the
+    """Open a terminal window running Claude's own sign-in, which opens the browser. The app never sees the
     password or the token: Claude Code keeps the sign-in, the same way it does for its own use."""
     try:
         cli = cli_path()
     except FileNotFoundError as e:
         raise HTTPException(500, str(e))
-    config.CACHE.mkdir(parents=True, exist_ok=True)
-    script = config.CACHE / "Sign in to Claude.command"
-    quoted = "'" + cli.replace("'", "'\\''") + "'"
-    script.write_text("#!/bin/sh\ncd \"$HOME\"\nclear\n"
-                      "echo 'Signing SFX Librarian in to Claude. Your browser will open: sign in there with your "
-                      "Claude account.'\necho\n"
-                      f"{quoted} auth login\n"
-                      "echo\necho 'You can close this window and go back to SFX Librarian.'\n")
-    script.chmod(0o755)
-    subprocess.Popen(["open", str(script)])
+    try:
+        desktop.run_in_terminal(
+            config.CACHE, "Sign in to Claude",
+            "Signing SFX Librarian in to Claude. Your browser will open: sign in there with your Claude account.",
+            cli, ["auth", "login"], "You can close this window and go back to SFX Librarian.")
+    except OSError as e:
+        raise HTTPException(500, str(e))
     return {"ok": True}
 
 
