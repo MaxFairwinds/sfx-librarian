@@ -51,6 +51,10 @@ def _warm():
             _semantic(c)
     except Exception:
         pass  # the first search tries again and reports what is wrong
+    try:
+        assistant.account_now()  # so the Assistant panel knows at once whether Claude is signed in
+    except Exception:
+        pass
 
 
 threading.Thread(target=_warm, daemon=True).start()
@@ -479,6 +483,13 @@ def start_embed(stop: bool = False):
             _embed.update(running=True, phase="starting", done=0, total=0, error=None)
             threading.Thread(target=_run_embed, daemon=True).start()
     return _embed
+
+
+@app.get("/whoami")
+def whoami():
+    """The Mac user this backend runs as. The app asks before using a backend it did not start: one that
+    belongs to another user account (left open behind fast user switching) is not this user's library."""
+    return {"uid": os.getuid()}
 
 
 @app.get("/status")

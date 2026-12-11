@@ -666,20 +666,37 @@ class ChatMessage(BaseModel):
     chat_id: int | None = None   # a saved chat to continue; none starts a new one
 
 
-@router.get("/assistant/account")
-def account():
+_account_seen: tuple[float, dict] | None = None
+
+
+def account_now(fresh: bool = False) -> dict:
     """Whether Claude can be reached from this Mac, and how: an API key in the environment, or the Claude
-    account signed in here. Says nothing about who the account belongs to."""
+    account signed in here. Says nothing about who the account belongs to. Asking Claude Code takes a
+    second or more, so a "signed in" answer is reused for a minute; "not signed in" is always asked again,
+    so the app notices a sign-in straight away."""
+    global _account_seen
     if os.environ.get("ANTHROPIC_API_KEY"):
         return {"signed_in": True, "method": "api_key", "plan": None}
+    if not fresh and _account_seen and time.monotonic() - _account_seen[0] < 60:
+        return _account_seen[1]
     try:
         got = subprocess.run([cli_path(), "auth", "status"], capture_output=True, text=True, timeout=30,
                              stdin=subprocess.DEVNULL)
         info = json.loads(got.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
         return {"signed_in": False, "method": None, "plan": None, "problem": str(e)[:200]}
-    return {"signed_in": bool(info.get("loggedIn")), "method": info.get("authMethod"),
-            "plan": info.get("subscriptionType")}
+    found = {"signed_in": bool(info.get("loggedIn")), "method": info.get("authMethod"),
+             "plan": info.get("subscriptionType")}
+    _account_seen = (time.monotonic(), found) if found["signed_in"] else None
+    return found
+
+
+NOT_SIGNED_IN = "Claude is not signed in on this Mac. Click Sign in to Claude below, then ask again."
+
+
+@router.get("/assistant/account")
+def account():
+    return account_now()
 
 
 @router.post("/assistant/sign-in")
@@ -713,6 +730,8 @@ async def chat(body: ChatMessage):
         raise HTTPException(400, "message is empty")
     if _current is not None and _current.out is not None:
         raise HTTPException(409, "The assistant is still answering.")
+    if not (await asyncio.to_thread(account_now))["signed_in"]:
+        raise HTTPException(401, NOT_SIGNED_IN)   # say so now: without an account the question fails late, or not at all
     if body.selected:
         rows = await asyncio.to_thread(_rows, body.selected[:10])
         if rows:

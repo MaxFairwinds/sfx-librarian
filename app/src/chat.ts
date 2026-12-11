@@ -161,16 +161,19 @@ export function initChat(hooks: ChatHooks) {
     };
     try {
       const r = await post("/chat", { message, selected: hooks.selected(), chat_id: chatId });
-      if (!r.ok || !r.body) throw new Error((await r.json().catch(() => null))?.detail ?? r.statusText);
-      const reader = r.body.getReader(), decoder = new TextDecoder();
-      let buf = "";
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        for (let i; (i = buf.indexOf("\n\n")) >= 0; buf = buf.slice(i + 2)) {
-          const line = buf.slice(0, i);
-          if (line.startsWith("data: ")) handle(JSON.parse(line.slice(6)));
+      if (r.status === 401) { fail((await r.json()).detail); known = false; allow(false); }
+      else if (!r.ok || !r.body) throw new Error((await r.json().catch(() => null))?.detail ?? r.statusText);
+      else {
+        const reader = r.body.getReader(), decoder = new TextDecoder();
+        let buf = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          for (let i; (i = buf.indexOf("\n\n")) >= 0; buf = buf.slice(i + 2)) {
+            const line = buf.slice(0, i);
+            if (line.startsWith("data: ")) handle(JSON.parse(line.slice(6)));
+          }
         }
       }
     } catch (e) {
@@ -185,12 +188,23 @@ export function initChat(hooks: ChatHooks) {
   // ---- sign-in: shown when Claude has no account or key to use on this Mac
   const signin = $("chat-signin"), signinBtn = $<HTMLButtonElement>("chat-signin-btn"), signinText = signin.querySelector("span")!;
   const signedIn = async () => {
-    try { return !!(await (await fetch(`${API}/assistant/account`)).json()).signed_in; } catch { return true; } // backend not up yet: say nothing
+    try { return !!(await (await fetch(`${API}/assistant/account`)).json()).signed_in; } catch { return null; } // backend not up yet
   };
-  let waiting = 0;
+  const ASK = input.placeholder;
+  // Nothing can be typed until the sign-in is known to be there.
+  const allow = (state: boolean | null) => {
+    signin.hidden = state !== false;
+    input.disabled = send.disabled = !state;
+    input.placeholder = state ? ASK : state === false ? "Sign in to Claude to use the assistant." : "Checking the Claude sign-in…";
+    if (state && !panel.hidden) input.focus();
+  };
+  let waiting = 0, known: boolean | null = null;
   async function checkAccount() {
     if (waiting) return;
-    signin.hidden = await signedIn();
+    if (!known) allow(known);
+    known = await signedIn();
+    if (!waiting) allow(known);
+    if (known === null) setTimeout(() => void checkAccount(), 2000); // the backend is still starting
   }
   signinBtn.addEventListener("click", async () => {
     const r = await post("/assistant/sign-in").catch(() => null);
@@ -204,6 +218,7 @@ export function initChat(hooks: ChatHooks) {
     }
     if (mine !== waiting) return;
     waiting = 0;
+    known = null;
     signinText.textContent = "Claude is not signed in on this Mac.";
     signinBtn.hidden = false;
     void checkAccount();

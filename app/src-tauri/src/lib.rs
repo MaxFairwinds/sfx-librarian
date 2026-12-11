@@ -8,6 +8,7 @@
 //!   `~/Library/Application Support/SFX Librarian`, where the index and chats are kept too.
 
 use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -83,6 +84,26 @@ async fn update_install(app: AppHandle) -> Result<(), String> {
 fn backend_running() -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port()));
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+}
+
+/// True when the backend already answering on the port says it runs as a different Mac user: the app left
+/// open in another account behind fast user switching. Its library and Claude sign-in are that user's.
+fn backend_is_someone_elses() -> bool {
+    let ask = || -> Option<String> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port()));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        stream.write_all(b"GET /whoami HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").ok()?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).ok()?;
+        let digits: String = reply.split("\"uid\":").nth(1)?.trim_start().chars().take_while(char::is_ascii_digit).collect();
+        Some(digits)
+    };
+    let me = Command::new("/usr/bin/id").arg("-u").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    match (ask(), me) {
+        (Some(theirs), Some(mine)) => !theirs.is_empty() && theirs != mine,
+        _ => false, // no answer to the question: an older backend, or one started by hand
+    }
 }
 
 /// Folder holding the Python backend of a checkout. Defaults to the checkout this app was
@@ -215,7 +236,13 @@ fn start_packaged(app: &AppHandle) {
 
 fn start_backend(app: &AppHandle) {
     if backend_running() {
-        return; // already started by hand (`uv run sfx serve`); leave it alone
+        if backend_is_someone_elses() {
+            app.state::<Backend>().say(
+                "failed: SFX Librarian is open in another user account on this Mac. Quit it there, or log that \
+                 account out, then open SFX Librarian here again.",
+            );
+        }
+        return; // otherwise it was started by hand (`uv run sfx serve`); leave it alone
     }
     if DIST {
         let app = app.clone();
