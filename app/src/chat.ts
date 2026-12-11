@@ -160,7 +160,11 @@ export function initChat(hooks: ChatHooks) {
       if (pinned) log.scrollTop = log.scrollHeight;
     };
     try {
-      const r = await post("/chat", { message, selected: hooks.selected(), chat_id: chatId });
+      let r = await post("/chat", { message, selected: hooks.selected(), chat_id: chatId });
+      if (r.status === 404 && chatId !== null) {   // the remembered chat was deleted, or belongs to another index: start a new one
+        setChat(null);
+        r = await post("/chat", { message, selected: hooks.selected(), chat_id: null });
+      }
       if (r.status === 401) { fail((await r.json()).detail); known = false; allow(false); }
       else if (!r.ok || !r.body) throw new Error((await r.json().catch(() => null))?.detail ?? r.statusText);
       else {
@@ -190,12 +194,13 @@ export function initChat(hooks: ChatHooks) {
   const signedIn = async () => {
     try { return !!(await (await fetch(`${API}/assistant/account`)).json()).signed_in; } catch { return null; } // backend not up yet
   };
-  const ASK = input.placeholder;
-  // Nothing can be typed until the sign-in is known to be there.
-  const allow = (state: boolean | null) => {
-    signin.hidden = state !== false;
-    input.disabled = send.disabled = !state;
-    input.placeholder = state ? ASK : state === false ? "Sign in to Claude to use the assistant." : "Checking the Claude sign-in…";
+  const SIGN_IN = "Sign in with your Claude account to use the assistant. It finds sounds from a description and can spot a video.";
+  // Until the sign-in is known to be there, the panel shows only this message: no chat, nothing to type into.
+  const allow = (state: boolean | null, note = "Checking whether Claude is signed in…") => {
+    panel.classList.toggle("locked", !state);
+    signin.hidden = !!state;
+    signinText.textContent = state === false ? SIGN_IN : note;
+    signinBtn.hidden = state !== false;
     if (state && !panel.hidden) input.focus();
   };
   let waiting = 0, known: boolean | null = null;
@@ -203,13 +208,14 @@ export function initChat(hooks: ChatHooks) {
     if (waiting) return;
     if (!known) allow(known);
     known = await signedIn();
-    if (!waiting) allow(known);
-    if (known === null) setTimeout(() => void checkAccount(), 2000); // the backend is still starting
+    if (waiting) return;
+    allow(known, "The assistant will be here once the app has finished starting up.");
+    if (known === null) setTimeout(() => void checkAccount(), 2000);
   }
   signinBtn.addEventListener("click", async () => {
     const r = await post("/assistant/sign-in").catch(() => null);
-    if (!r?.ok) { signinText.textContent = "Could not start the sign-in."; return; }
-    signinText.textContent = "Finish signing in in your browser…";
+    if (!r?.ok) { signinText.textContent = "Could not start the sign-in. Quit SFX Librarian, open it again and try once more."; return; }
+    signinText.textContent = "A Terminal window has opened and your browser will follow. Sign in there; this panel changes by itself when you are done.";
     signinBtn.hidden = true;
     const mine = ++waiting;
     for (let i = 0; i < 200 && mine === waiting; i++) {   // about ten minutes
@@ -219,8 +225,6 @@ export function initChat(hooks: ChatHooks) {
     if (mine !== waiting) return;
     waiting = 0;
     known = null;
-    signinText.textContent = "Claude is not signed in on this Mac.";
-    signinBtn.hidden = false;
     void checkAccount();
   });
 

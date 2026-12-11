@@ -499,7 +499,7 @@ async function pollStatus() {
     scanWasRunning = sc.running;
     return true;
   } catch {
-    els.scanStatus.textContent = "Backend not running";
+    els.scanStatus.textContent = ready ? "Backend not running" : "" // while starting, the list area says what is happening;
     return false;
   }
 }
@@ -806,6 +806,8 @@ async function start() {
     const setup = inTauri ? await invoke<string>("setup_state").catch(() => "") : "";
     if (!setup.startsWith("failed: ") && (await pollStatus())) break;
     showEmpty(setup === "installing" ? "Setting up for first use: downloading the search engine (about 1.5 GB). This takes a few minutes and happens once."
+      : setup === "updating" ? "Finishing the update: bringing the search engine in line with the new version…"
+      : setup === "starting" ? (i < 40 ? "Starting the search engine…" : "Starting the search engine. The first start after setup can take a minute or two.")
       : setup.startsWith("failed: ") ? `Setup problem: ${setup.slice(8)}`
       : i < 40 ? "Starting the search backend…" : "The search backend is not answering on port 47810. Start it with: uv run sfx serve");
     await new Promise((r) => setTimeout(r, 500));
