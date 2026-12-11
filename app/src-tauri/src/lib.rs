@@ -148,6 +148,24 @@ fn background(program: &Path) -> Command {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    // An AppImage starts the app with its own folder put into many settings (library and Python paths
+    // among them), which is right for the app and wrong for anything else: Python then looks for its own
+    // files inside the AppImage. Programs this app starts get those settings without the AppImage's entries.
+    #[cfg(target_os = "linux")]
+    if let Some(appdir) = std::env::var("APPDIR").ok().filter(|d| !d.is_empty()) {
+        for (name, value) in std::env::vars() {
+            if !value.contains(&appdir) {
+                continue;
+            }
+            let rest: Vec<&str> = value.split(':').filter(|part| !part.contains(&appdir)).collect();
+            if rest.iter().all(|part| part.is_empty()) {
+                cmd.env_remove(&name);
+            } else {
+                cmd.env(&name, rest.join(":"));
+            }
+        }
+        cmd.env_remove("PYTHONDONTWRITEBYTECODE");
+    }
     cmd
 }
 
