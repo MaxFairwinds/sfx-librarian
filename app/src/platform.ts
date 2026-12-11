@@ -2,6 +2,7 @@
 const ua = navigator.userAgent;
 export const isMac = /Mac/i.test(ua);
 export const isWindows = /Windows/i.test(ua);
+export const isLinux = !isMac && !isWindows;
 /** What the file manager is called here. */
 export const fileManager = isMac ? "Finder" : isWindows ? "Explorer" : "file manager";
 /** The last part of a path, whichever way its slashes lean. */

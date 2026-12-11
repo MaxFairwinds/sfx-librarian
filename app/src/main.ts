@@ -5,7 +5,7 @@ import { initChat } from "./chat";
 import { initSuggest } from "./suggest";
 import { api, type Collection, type Facets, type Library, type Row, type SearchResult } from "./api";
 import { Waveform } from "./waveform";
-import { addKey, baseName, fileManager, isMac, isWindows } from "./platform";
+import { addKey, baseName, fileManager, isLinux, isMac, isWindows } from "./platform";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -13,6 +13,7 @@ const inTauri = "__TAURI_INTERNALS__" in window;
 const FAVORITES = 1;
 $("btn-reveal").textContent = `Show in ${fileManager}`;
 if (!isMac) { $("key-add").textContent = "Ctrl"; $("drag-file").textContent = "Drag file to your DAW"; }
+if (isLinux && inTauri) { $("c-mono").parentElement!.hidden = true; $("key-mono").hidden = true; }
 const PAGE = 100;
 
 const els = {
@@ -206,6 +207,9 @@ let prefetchTimer = 0;
 function ensureGraph() {
   // Built on first playback (browsers need a user gesture). The gain node's channel count does the mono fold-down.
   if (actx) { void actx.resume(); return; }
+  // On Linux, sound sent through this graph comes out a second or more late, so the playhead runs ahead of
+  // what is heard. There the player is left to play by itself, and the Mono switch is not offered.
+  if (isLinux && inTauri) return;
   try {
     actx = new AudioContext();
     monoNode = actx.createGain();
@@ -785,7 +789,7 @@ document.addEventListener("keydown", (e) => {
   else if (k === "a") { e.preventDefault(); chat.open(); }
   else if (k === "s") { if (results[sel]) moreLikeThis(results[sel]); }
   else if (k === "l") { els.loop.checked = !els.loop.checked; audio.loop = els.loop.checked; }
-  else if (k === "m") { els.mono.checked = !els.mono.checked; els.mono.dispatchEvent(new Event("change")); }
+  else if (k === "m" && !els.mono.parentElement!.hidden) { els.mono.checked = !els.mono.checked; els.mono.dispatchEvent(new Event("change")); }
 });
 
 // ---------------------------------------------------------------- start
