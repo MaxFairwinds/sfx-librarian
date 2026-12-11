@@ -19,6 +19,9 @@ dependencies = [
     "anthropic>=2.17.0",
     "imageio-ffmpeg>=0.8.2",
     "claude-agent-sdk>=0.2.190",
+    # From 49 on there is no ready-built cryptography for Intel Macs, and building it needs developer tools
+    # the people who download the app do not have.
+    "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
 ]
 
 [project.scripts]
