@@ -662,7 +662,7 @@ def account_now(fresh: bool = False) -> dict:
     if not fresh and _account_seen and time.monotonic() - _account_seen[0] < 60:
         return _account_seen[1]
     try:
-        got = subprocess.run([cli_path(), "auth", "status"], capture_output=True, text=True, timeout=30,
+        got = subprocess.run([cli_path(), "auth", "status"], capture_output=True, text=True, timeout=90,
                              stdin=subprocess.DEVNULL)
         info = json.loads(got.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
