@@ -127,8 +127,10 @@ dialog#edit { width: min(640px, 94vw); }
 .msg .status:empty { display: none; }
 .msg .err { color: var(--no); }
 .msg .picks { border-color: var(--accent); color: var(--accent); background: none; text-align: left; white-space: normal; }
-#chat-signin { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 8px; border-top: 1px solid var(--line); color: var(--muted); }
+/* Until Claude is signed in, the panel is only this: no chat, nothing to type into. */
+#chat-signin { flex: 1; display: flex; flex-direction: column; gap: 14px; align-items: center; justify-content: center; padding: 24px; text-align: center; line-height: 1.45; color: var(--muted); }
 #chat-signin[hidden] { display: none; }
+#chat.locked #chat-log, #chat.locked #chat-history, #chat.locked #chat-form, #chat.locked #chat-past, #chat.locked #chat-new { display: none; }
 #chat-form { display: flex; gap: 6px; align-items: flex-end; padding: 8px; border-top: 1px solid var(--line); }
 #chat-input { flex: 1; min-width: 0; resize: none; background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font: inherit; color: inherit; outline: none; user-select: text; -webkit-user-select: text; }
 #chat-input:focus { border-color: var(--accent); }
