@@ -8,6 +8,8 @@ export interface ChatHooks {
   show: (ids: number[], title: string) => void;
   /** Play a sound the assistant mentioned. */
   play: (id: number) => void;
+  /** Drag a sound the assistant mentioned out of the app, as its file. */
+  drag: (id: number) => void;
   /** Collections changed. */
   refresh: () => void;
 }
@@ -25,10 +27,10 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 const post = (path: string, body?: unknown) =>
   fetch(API + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
 
-/** Claude's text, with #123 turned into a link that plays that sound and **bold** kept. */
+/** Claude's text, with #123 turned into a link that plays that sound (and drags out as its file) and **bold** kept. */
 const rich = (text: string) =>
   text.split(/(#\d+\b|\*\*[^*\n]+\*\*)/).map((part, i) =>
-    i % 2 === 0 ? esc(part) : part[0] === "#" ? `<a data-play="${part.slice(1)}">${part}</a>` : `<b>${esc(part.slice(2, -2))}</b>`).join("");
+    i % 2 === 0 ? esc(part) : part[0] === "#" ? `<a data-play="${part.slice(1)}" draggable="true" title="Click to play. Drag it into your DAW.">${part}</a>` : `<b>${esc(part.slice(2, -2))}</b>`).join("");
 
 export function initChat(hooks: ChatHooks) {
   const panel = $("chat"), log = $("chat-log"), input = $<HTMLTextAreaElement>("chat-input"), send = $<HTMLButtonElement>("chat-send");
@@ -246,6 +248,13 @@ export function initChat(hooks: ChatHooks) {
     const t = e.target as HTMLElement;
     if (t.dataset.play) hooks.play(+t.dataset.play);
     else if (t.dataset.list) { const l = lists[+t.dataset.list]; hooks.show(l.ids, l.title); }
+  });
+  // A sound named in the chat drags out like a row of the list, whatever the list shows by now.
+  log.addEventListener("dragstart", (e) => {
+    const t = e.target as HTMLElement;
+    if (!t.dataset?.play) return;
+    e.preventDefault(); // replace the web drag with a native file drag
+    hooks.drag(+t.dataset.play);
   });
   $("chat-new").addEventListener("click", async () => {
     await post("/chat/reset").catch(() => null);

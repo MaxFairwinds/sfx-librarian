@@ -584,6 +584,11 @@ const chat = initChat({
     api.files([id]).then((res) => { if (res.results[0]) loadSound(res.results[0], true); else toast(`Sound #${id} is not in the index`); },
       (e) => toast(e.message));
   },
+  drag: (id) => void (async () => {
+    const r = results.find((x) => x.id === id) ?? (current?.id === id ? current : (await api.files([id])).results[0]);
+    if (!r) { toast(`Sound #${id} is not in the index`); return; }
+    await dragOut(async () => [await dragPathFor(r)], [r]);
+  })().catch((e) => toast(e.message)),
   refresh: () => void refreshFacets(),
 });
 

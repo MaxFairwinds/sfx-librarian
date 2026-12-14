@@ -122,7 +122,7 @@ dialog#edit { width: min(640px, 94vw); }
 .msg { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
 .msg.user { align-self: flex-end; max-width: 88%; background: var(--panel2); border: 1px solid var(--line); border-radius: 9px; padding: 5px 9px; }
 .msg.claude { display: grid; gap: 6px; justify-items: start; }
-.msg a { color: var(--accent); cursor: pointer; font-variant-numeric: tabular-nums; }
+.msg a { color: var(--accent); cursor: pointer; font-variant-numeric: tabular-nums; -webkit-user-drag: element; }
 .msg a:hover { text-decoration: underline; }
 .msg .status { color: var(--muted); font-style: italic; }
 .msg .status:empty { display: none; }
