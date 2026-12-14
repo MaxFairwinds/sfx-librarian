@@ -77,8 +77,10 @@ categories, library and folder names.
 Pretraining: the open model "larger_clap_general" from LAION, run locally. It turns audio and text into vectors in \
 one shared space, so a written description can be compared with how a sound actually sounds, and one sound with \
 another. Each file is listened to in 10-second windows at 48 kHz (long files are sampled; files over 30 seconds \
-also keep a vector per window, so one part of a long recording can match). It is built once per library with \
-"Build sound matching" in the Libraries dialog; the first time downloads the model (about 800 MB). A normal search \
+also keep a vector per window, so one part of a long recording can match). It is built with "Build sound \
+matching" in the Libraries dialog; the first time downloads the model (about 800 MB). Once it has been built, sounds \
+added by a later scan are added to it right after that scan (the status line shows the progress), and the same \
+button adds any that are still outside it. library_overview says how much of the library it covers. A normal search \
 combines the keyword ranking and the sound-matching ranking (reciprocal rank fusion).
 - Measured properties (level, peak, brightness, noisiness, pitch, attack) are plain signal measurements, not a model.
 - "Suggested" categories, descriptions and keywords for files that came without them are written by Claude from the \
@@ -182,11 +184,33 @@ def _search(a: dict) -> str:
 
 def _similar(a: dict) -> str:
     from . import api
+    limit = max(1, min(int(a.get("limit") or 15), 40))
     try:
-        res = api.similar(file_id=int(a["sound_id"]), limit=max(1, min(int(a.get("limit") or 15), 40)))
+        res = api.similar(file_id=int(a["sound_id"]), limit=limit)
     except HTTPException as e:
-        raise ValueError(str(e.detail)) from e
+        if e.status_code != 409:
+            raise ValueError(str(e.detail)) from e
+        return _similar_by_words(int(a["sound_id"]), limit)
     return "\n".join(_line(r) for r in res["results"]) or "Nothing in the library sounds close to it."
+
+
+def _similar_by_words(sound_id: int, limit: int) -> str:
+    """For a sound that is not in sound matching yet (scanned after it was built): its audio cannot be compared,
+    but what is written about it can be matched against how the other sounds sound."""
+    from . import api
+    note = (f"#{sound_id} is not in sound matching yet, so its audio could not be compared. Tell the user: "
+            "\"Build sound matching\" in the Libraries dialog adds the sounds scanned since it was last built.")
+    row = next(iter(_rows([sound_id])), None)
+    words = " ".join(filter(None, [row.get("fx_name"), row.get("description")])).strip() if row else ""
+    if not words:
+        raise ValueError(note)
+    res = api.search(q="", mode="semantic", category=None, source_id=None, min_duration=None, max_duration=None,
+                     channels=None, sample_rate=None, collection_id=None, include_duplicates=False, limit=limit + 1,
+                     offset=0, meaning=words[:300], sort=None, pitched=None, min_pitch=None, max_pitch=None)
+    lines = [_line(r) for r in res["results"] if r["id"] != sound_id][:limit]
+    if res["mode"] == "browse" or not lines:
+        raise ValueError(note)
+    return "\n".join([note, "These were matched from its written description instead (less exact):", *lines])
 
 
 def _rows(ids: list) -> list[dict]:
@@ -198,14 +222,35 @@ def _rows(ids: list) -> list[dict]:
 
 
 def _overview(_a: dict) -> str:
-    from . import api
+    from . import api, vectors
     f = api.facets()
     libs = [f"{x['name']} ({x['n']})" for x in f["libraries"] if x["n"]]
     return "\n".join([
         "Libraries: " + ("; ".join(libs) or "(none)"),
         "Categories: " + ("; ".join(f"{x['name']} ({x['n']})" for x in f["categories"]) or "(none)"),
         "Collections: " + ("; ".join(f"{x['name']} ({x['n']})" for x in f["collections"]) or "(none)"),
+        _matching(api, vectors),
     ])
+
+
+def _matching(api, vectors) -> str:
+    """How much of the library sound matching covers, and which libraries have sounds outside it."""
+    with api.conn() as c:
+        n = vectors.counts(c)
+        if not n["model"] or not n["embedded"]:
+            return ("Sound matching: not built. Searching by meaning and comparing sounds do not work until the "
+                    "user clicks \"Build sound matching\" in the Libraries dialog.")
+        out = c.execute(
+            """SELECT s.name, count(*) FROM files f JOIN sources s ON s.id = f.source_id
+               WHERE f.missing = 0 AND f.dup_of IS NULL AND f.error IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.file_id = f.id AND e.seg_start = ? AND e.model = ?)
+               GROUP BY s.id ORDER BY count(*) DESC""", (vectors.FILE_VEC, n["model"])).fetchall()
+    line = f"Sound matching: built for {n['embedded']} of {n['total']} sounds."
+    if out:
+        line += (" Not yet in it (found by keywords only, and cannot be compared by sound, until the user clicks "
+                 "\"Build sound matching\" in the Libraries dialog): "
+                 + "; ".join(f"{name} ({k})" for name, k in out[:30]))
+    return line
 
 
 def _collect(a: dict) -> str:
@@ -406,7 +451,8 @@ def _tools(emit):
         tool("sound_details", "Full description, keywords, file path and use history of sounds.",
              {"type": "object", "properties": {"sound_ids": _IDS}, "required": ["sound_ids"]})(
             wrap(lambda a: "\n".join(_line(r, full=True) for r in _rows(a["sound_ids"][:40])) or "No such sounds.")),
-        tool("library_overview", "List the libraries, categories and collections, with how many sounds each has.",
+        tool("library_overview", "List the libraries, categories and collections, with how many sounds each has, and "
+             "how much of the library sound matching covers.",
              {"type": "object", "properties": {}})(wrap(_overview)),
         tool("my_activity", "Sounds the user dragged into their DAW or listened to recently, most telling first, with "
              "how often and whether each was one of your picks.", {"type": "object", "properties": {

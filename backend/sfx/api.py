@@ -124,7 +124,7 @@ def similar(file_id: int, category: str | None = None, source_id: int | None = N
         vindex.refresh(c, force=True)
         qvec = vindex.vector(file_id)
         if qvec is None:
-            raise HTTPException(409, "This sound has not been listened to yet. Build sound matching in the Libraries dialog.")
+            raise HTTPException(409, "This sound is not in sound matching yet. Click Build sound matching in the Libraries dialog to add it.")
         return searchmod.by_vector(c, qvec, f, max(1, min(limit, 500)), vindex, exclude=file_id, audio_query=True)
 
 
@@ -446,6 +446,14 @@ def _run_scan():
         _scan["error"] = str(e)
     finally:
         _scan.update(running=False, phase=None, root=None)
+    # Sounds the scan brought in join sound matching without being asked, once sound matching has been built:
+    # otherwise a new library is found by keywords only, and nothing says why.
+    last = _scan["last"] or {}
+    if not _scan["error"] and (last.get("new") or last.get("updated")):
+        with conn() as c:
+            built = vectors.active_model(c) is not None
+        if built:
+            _begin_embed()
 
 
 @app.post("/scan")
@@ -471,18 +479,23 @@ def _run_embed():
         _embed.update(running=False, phase=None)
 
 
+def _begin_embed():
+    with _scan_lock:
+        if not _embed["running"]:
+            _embed_stop.clear()
+            _embed.update(running=True, phase="starting", done=0, total=0, error=None)
+            threading.Thread(target=_run_embed, daemon=True).start()
+
+
 @app.post("/embed")
 def start_embed(stop: bool = False):
     """Listen to every sound that has not been listened to yet, so it can be found by meaning and sorted by its
     measured properties (what `sfx embed` does). Runs in the background; `stop=true` ends it after the files in
     hand, and starting again carries on from there. The first run downloads the model (about 800 MB)."""
-    with _scan_lock:
-        if stop:
-            _embed_stop.set()
-        elif not _embed["running"]:
-            _embed_stop.clear()
-            _embed.update(running=True, phase="starting", done=0, total=0, error=None)
-            threading.Thread(target=_run_embed, daemon=True).start()
+    if stop:
+        _embed_stop.set()
+    else:
+        _begin_embed()
     return _embed
 
 
