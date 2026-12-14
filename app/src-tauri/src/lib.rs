@@ -27,6 +27,8 @@ fn port() -> u16 {
 }
 /// True in the downloadable build (dist.sh compiles with `--cfg sfx_dist`).
 const DIST: bool = cfg!(sfx_dist);
+/// This app's version. The backend it starts is told, and says so when asked (/whoami).
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The checkout this app was built from. Left out of the downloadable build, which never uses it.
 #[cfg(not(sfx_dist))]
 const CHECKOUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../backend");
@@ -90,6 +92,20 @@ async fn update_install(app: AppHandle) -> Result<(), String> {
     let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
         return Err("This is already the newest version.".into());
     };
+    // On Windows the installer ends this program on the spot, with no ordinary quit: the backend is stopped
+    // here first, or it would outlive the app and the new version would find the old one still answering.
+    #[cfg(windows)]
+    {
+        let bytes = update.download(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
+        let state = app.state::<Backend>();
+        state.quitting.store(true, Ordering::SeqCst);
+        let child = state.child.lock().unwrap().take();
+        if let Some(mut child) = child {
+            stop(&mut child);
+        }
+        update.install(bytes).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
     update.download_and_install(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
     // An AppImage is reopened by hand: started again from inside the running one, it would inherit the old
     // one's library paths, which no longer exist once this app has quit. The short wait lets the backend stop.
@@ -147,23 +163,59 @@ fn me() -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// True when the backend already answering on the port says it runs as a different user: the app left
-/// open in another account behind fast user switching. Its library and Claude sign-in are that user's.
-fn backend_is_someone_elses() -> bool {
-    let ask = || -> Option<String> {
-        let addr = SocketAddr::from(([127, 0, 0, 1], port()));
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-        stream.write_all(b"GET /whoami HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").ok()?;
-        let mut reply = String::new();
-        stream.read_to_string(&mut reply).ok()?;
-        let body: serde_json::Value = serde_json::from_str(reply.split("\r\n\r\n").nth(1)?).ok()?;
-        Some(body.get("user")?.as_str()?.to_string())
+/// What the backend already answering on the port says about itself (/whoami): the user it runs as, its
+/// process, and the version of the app that started it. Older backends leave out the last two.
+#[derive(Default)]
+struct Answering {
+    user: String,
+    pid: Option<u32>,
+    app: String,
+}
+
+fn who_answers() -> Option<Answering> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port()));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream.write_all(b"GET /whoami HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").ok()?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).ok()?;
+    let body: serde_json::Value = serde_json::from_str(reply.split("\r\n\r\n").nth(1)?).ok()?;
+    let text = |name: &str| body.get(name).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    Some(Answering {
+        user: text("user"),
+        pid: body.get("pid").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok()),
+        app: text("app"),
+    })
+}
+
+/// The process listening on the backend's port, for a backend too old to say, or too stuck to answer.
+fn listener() -> Option<u32> {
+    let out = if cfg!(windows) {
+        let ask = format!("(Get-NetTCPConnection -LocalPort {} -State Listen).OwningProcess", port());
+        background(Path::new("powershell")).args(["-NoProfile", "-Command", &ask]).output().ok()?
+    } else {
+        Command::new("lsof").args(["-nP", "-t", &format!("-iTCP:{}", port()), "-sTCP:LISTEN"]).output().ok()?
     };
-    match (ask(), me()) {
-        (Some(theirs), Some(mine)) => !theirs.is_empty() && theirs != mine,
-        _ => false, // no answer to the question: an older backend, or one started by hand
+    String::from_utf8_lossy(&out.stdout).split_whitespace().next()?.parse().ok()
+}
+
+/// Stop a backend this app did not start: one left running by an earlier version of the app, which an
+/// update on Windows ends without its ordinary quit. True once the port is free. Another user's backend
+/// cannot be stopped from here and stays.
+fn stop_leftover(pid: Option<u32>) -> bool {
+    let Some(pid) = pid.or_else(listener) else { return false };
+    if cfg!(windows) {
+        let _ = background(Path::new("taskkill")).args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+    } else {
+        let _ = Command::new("kill").arg(pid.to_string()).output();
     }
+    for _ in 0..40 {
+        if !backend_running() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    false
 }
 
 /// Folder holding the Python backend of a checkout. Defaults to the checkout this app was
@@ -361,6 +413,7 @@ fn start_packaged(app: &AppHandle) {
 
     let mut cmd = serve(&python, &backend);
     cmd.env("SFX_HOME", support.join("data")).env("PYTHONPYCACHEPREFIX", support.join("pycache"));
+    cmd.env("SFX_APP_VERSION", VERSION);
     let backend_log = support.join("backend.log");
     if let Ok((out, err)) = File::create(&backend_log).and_then(|f| Ok((f.try_clone()?, f))) {
         cmd.stdout(out).stderr(err);
@@ -421,13 +474,22 @@ fn register_launcher() {
 
 fn start_backend(app: &AppHandle) {
     if backend_running() {
-        if backend_is_someone_elses() {
+        let answering = who_answers();
+        let theirs = answering.as_ref().map(|a| a.user.as_str()).unwrap_or("");
+        if !theirs.is_empty() && me().is_some_and(|mine| mine != theirs) {
             app.state::<Backend>().say(
                 "failed: SFX Librarian is open in another user account on this computer. Quit it there, or log that \
                  account out, then open SFX Librarian here again.",
             );
+            return;
         }
-        return; // otherwise it was started by hand (`uv run sfx serve`); leave it alone
+        // The downloadable build runs its own backend. One of another version, or one that does not answer,
+        // was left behind by an earlier version of the app: it is replaced. A build from a checkout leaves
+        // whatever is answering alone (it was started by hand: `uv run sfx serve`).
+        let ours = answering.as_ref().is_some_and(|a| a.app == VERSION);
+        if !DIST || ours || !stop_leftover(answering.and_then(|a| a.pid)) {
+            return;
+        }
     }
     if DIST {
         let app = app.clone();
