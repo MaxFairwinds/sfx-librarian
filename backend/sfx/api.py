@@ -489,8 +489,9 @@ def start_embed(stop: bool = False):
 @app.get("/whoami")
 def whoami():
     """The user this backend runs as. The app asks before using a backend it did not start: one that
-    belongs to another user account (left open behind fast user switching) is not this user's library."""
-    return {"user": desktop.user()}
+    belongs to another user account (left open behind fast user switching) is not this user's library, and
+    one started by an earlier version of the app (`app`) is stopped (`pid`) and replaced."""
+    return {"user": desktop.user(), "pid": os.getpid(), "app": os.environ.get("SFX_APP_VERSION", "")}
 
 
 # The counts /status reports walk large tables. On a disk that has just been started, with the vectors being
