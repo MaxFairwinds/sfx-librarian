@@ -3360,7 +3360,7 @@ dependencies = [
 
 [[package]]
 name = "sfx-librarian"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde_json",
  "tauri",
