@@ -239,7 +239,18 @@ def cmd_assistant_login(a):
 
 
 def cmd_serve(a):
+    # Said step by step, because the first start after an install or update can take a while: the app's window
+    # shows the latest line while it waits.
+    def say(line):   # plain ASCII: on Windows this log is not written as UTF-8
+        print(line, flush=True)
+
+    t0 = time.time()
+    say("Loading the search engine's code")
     import uvicorn
+    import fastapi  # noqa: F401  (the slow part of the imports)
+    say("Opening the library index")
+    from . import api
+    say(f"Starting to answer on port {a.port} ({time.time() - t0:.0f} s so far)")
 
     uvicorn.run("sfx.api:app", host=config.HOST, port=a.port, log_level="warning" if a.quiet else "info")
 

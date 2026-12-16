@@ -62,9 +62,16 @@ export function initChat(hooks: ChatHooks) {
     const el = document.createElement("button");
     el.className = "picks";
     el.dataset.list = String(lists.length - 1);
-    el.textContent = `${p.title} · ${p.ids.length} ${p.ids.length === 1 ? "sound" : "sounds"}`;
+    el.textContent = `Show in list: ${p.title} · ${p.ids.length} ${p.ids.length === 1 ? "sound" : "sounds"}`;
     el.title = "Show these in the list again";
     return el;
+  };
+  // A reply that names sounds (#123) gets a button for them too, so they can be listed even when the assistant
+  // did not put them in the list itself. Not repeated when the reply already has a button for the same sounds.
+  const named = (el: HTMLElement, text: string, picks: Picks[]) => {
+    const ids = [...new Set([...text.matchAll(/#(\d+)\b/g)].map((m) => +m[1]))];
+    const same = (p: Picks) => p.ids.length === ids.length && ids.every((id) => p.ids.includes(id));
+    if (ids.length > 1 && !picks.some(same)) el.append(chip({ ids, title: "Sounds named in this reply" }));
   };
   const errEl = (msg: string) => { const el = document.createElement("div"); el.className = "err"; el.textContent = msg; return el; };
   const clear = () => { log.innerHTML = ""; lists.length = 0; };
@@ -130,6 +137,7 @@ export function initChat(hooks: ChatHooks) {
       const el = add("claude");
       if (m.text) { const body = document.createElement("div"); body.innerHTML = rich(m.text); el.append(body); }
       for (const p of m.picks) el.append(chip(p));
+      named(el, m.text ?? "", m.picks);
       if (m.error) el.append(errEl(m.error));
     }
     void showPast(false);
@@ -148,6 +156,7 @@ export function initChat(hooks: ChatHooks) {
     status.textContent = "Thinking…";
     reply.append(body, status);
     let text = "";
+    const shown: Picks[] = [];
     const fail = (msg: string) => reply.append(errEl(msg));
     const handle = (ev: ChatEvent) => {
       const pinned = log.scrollTop + log.clientHeight > log.scrollHeight - 40;
@@ -155,7 +164,8 @@ export function initChat(hooks: ChatHooks) {
       else if (ev.type === "text") { text += ev.text; body.innerHTML = rich(text); status.textContent = ""; }
       else if (ev.type === "tool") status.textContent = `${ev.label}…`;
       else if (ev.type === "show") {
-        reply.insertBefore(chip({ ids: ev.ids, title: ev.title }), status);
+        shown.push({ ids: ev.ids, title: ev.title });
+        reply.insertBefore(chip(shown[shown.length - 1]), status);
         hooks.show(ev.ids, ev.title);
       } else if (ev.type === "refresh") hooks.refresh();
       else if (ev.type === "error") { fail(ev.message); void checkAccount(); }
@@ -186,6 +196,7 @@ export function initChat(hooks: ChatHooks) {
       fail(`Could not reach the assistant: ${(e as Error).message}`);
     }
     status.remove();
+    if (text) named(reply, text, shown);
     if (!reply.textContent) reply.remove();
     setBusy(false);
     input.focus();

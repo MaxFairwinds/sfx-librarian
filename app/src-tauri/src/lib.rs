@@ -60,7 +60,8 @@ fn setup_state(state: tauri::State<Backend>) -> String {
     state.setup.lock().unwrap().clone()
 }
 
-/// What the setup is doing right now: the latest line of its log ("Downloading torch (120.9MiB)").
+/// What the setup, and then the starting backend, is doing right now: the latest line of its log
+/// ("Downloading torch (120.9MiB)", "Opening the library index").
 #[tauri::command]
 fn setup_detail(state: tauri::State<Backend>) -> String {
     let Some(path) = state.log.lock().unwrap().clone() else { return String::new() };
@@ -418,6 +419,8 @@ fn start_packaged(app: &AppHandle) {
     if let Ok((out, err)) = File::create(&backend_log).and_then(|f| Ok((f.try_clone()?, f))) {
         cmd.stdout(out).stderr(err);
     }
+    // The backend says what it is doing as it starts; the window shows the latest line.
+    *state.log.lock().unwrap() = Some(backend_log.clone());
     match cmd.spawn() {
         Ok(child) => {
             if !keep(&state, child) {

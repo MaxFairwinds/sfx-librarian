@@ -51,8 +51,9 @@ ranking by relevance, so keep the query specific when you sort.
 There are two ways to fill it, and which one depends on what they asked for:
   - They ask for a kind of sound ("prairie sounds", "door slams", "what wind do I have"): they want all of them, and \
 choosing among them is their job, not yours. Call show_all_matches with searches that cover the request (the obvious \
-keywords, synonyms as separate searches, and a `meaning` for sounds that fit without the word in their name). It \
-puts every match in the list and tells you how many there are and what they are made up of. Never cut such a \
+keywords, synonyms as separate searches, and a `meaning` describing the sound). Every search there matches by \
+sound as well as by words, so sounds that fit without the word in their name are included. It puts every match in \
+the list, the closest first, and tells you how many there are and what they are made up of. Never cut such a \
 request down to a handful.
   - They ask you to choose ("the best", "one that", "a few options for", a specific moment in their project): search, \
 compare, and call show_sounds with your picks, best first. Say how many other matches there are, so they can ask \
@@ -204,7 +205,7 @@ def _search(a: dict) -> str:
     return "\n".join(filter(None, [head, more, *lines]))
 
 
-ALL_SHOWN = 500   # as many as the app's list takes from the assistant in one go
+ALL_SHOWN = 1000   # as many as the app's list takes from the assistant in one go
 
 
 def _all_matches(a: dict) -> tuple[list[int], str]:
@@ -214,29 +215,40 @@ def _all_matches(a: dict) -> tuple[list[int], str]:
     if not searches:
         raise ValueError("Give at least one search.")
     rows: dict[int, dict] = {}
+    score: dict[int, float] = {}
     notes, beyond = [], 0
     for one in searches:
         query, meaning = (one.get("query") or "").strip(), (one.get("meaning") or "").strip()
         if not query and not meaning and not any(one.get(k) for k in _NARROWING):
             raise ValueError("Each search needs a query, a meaning, or both.")
-        found = 0
-        # Keywords: every match. Meaning: every sound the matching model counts as close.
-        for mode in (["keyword"] if query else []) + (["semantic"] if meaning else []) or ["keyword"]:
-            part = {**one, "meaning": None} if mode == "keyword" else {**one, "query": None}
+        found: set[int] = set()
+        # Keywords: every match. By sound: every sound the matching model counts as close to the description.
+        # With keywords and no description, the app's own combined search adds the sounds that fit the words
+        # by sound without having them in their name (a word alone is a loose description, so that search is
+        # the stricter one). A sorted search keeps to its keywords.
+        modes = (["keyword"] if query else []) + (["semantic"] if meaning else ["auto"] if query and not one.get("sort_by") else [])
+        for mode in modes or ["keyword"]:
+            part = {**one, "query": None} if mode == "semantic" else {**one, "meaning": None}
             res = _run_search(part, mode, ALL_SHOWN)
             if mode == "semantic" and res["mode"] == "browse":
-                notes.append(f"matching by meaning was not available for {meaning!r}")
+                notes.append(f"matching by sound was not available for {meaning!r}")
                 continue
+            if mode == "auto" and res["mode"] != "hybrid":
+                continue   # sound matching is not available: the keyword search above has it all
             if mode == "keyword" and res["mode"] not in ("all", "browse"):
                 continue   # nothing matches every word: near misses are not what "all of them" means
             beyond += max(0, res["total"] - len(res["results"]))
-            found += res["total"]
-            for r in res["results"]:
+            # Best first across all the searches: a sound gains from each list it is in, most from a high place
+            # (the same fusion the app's own search uses).
+            weight = search.VECTOR_WEIGHT if mode == "semantic" else 1.0
+            for rank, r in enumerate(res["results"]):
                 rows.setdefault(r["id"], r)
-        notes.append(f"{' + '.join(filter(None, [query and repr(query), meaning and repr(meaning)])) or 'filters'}: {found}")
+                score[r["id"]] = score.get(r["id"], 0.0) + weight / (search.RRF_K + rank + 1)
+                found.add(r["id"])
+        notes.append(f"{' + '.join(filter(None, [query and repr(query), meaning and repr(meaning)])) or 'filters'}: {len(found)}")
     if not rows:
         return [], "No sounds match any of these searches. " + "; ".join(notes)
-    shown = list(rows.values())[:ALL_SHOWN]
+    shown = sorted(rows.values(), key=lambda r: -score[r["id"]])[:ALL_SHOWN]
     left_out = len(rows) - len(shown) + beyond
 
     def tally(key) -> str:
@@ -248,7 +260,7 @@ def _all_matches(a: dict) -> tuple[list[int], str]:
 
     channels = lambda r: {1: "mono", 2: "stereo"}.get(r["channels"], f"{r['channels']} channels" if r["channels"] else "")
     told = [
-        f"The app's list now shows {len(shown)} sounds: every match of these searches"
+        f"The app's list now shows {len(shown)} sounds, the closest matches first: every match of these searches"
         + (f", except about {left_out} more that did not fit (the list takes {ALL_SHOWN} from you at a time; "
            "narrow the searches, or split them by library or category, to show the rest)." if left_out else "."),
         "Per search (with overlaps): " + "; ".join(notes),

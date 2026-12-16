@@ -831,12 +831,14 @@ async function start() {
     // The downloadable app installs its backend on first launch and says so here. A setup problem comes
     // first: a backend may be answering that is not this user's (the app open in another account).
     const setup = inTauri ? await invoke<string>("setup_state").catch(() => "") : "";
-    if (!setup.startsWith("failed: ") && (await pollStatus())) break;
+    // A backend that has the port but is not answering yet must not hold up what the window says.
+    const answered = await Promise.race([pollStatus(), new Promise<boolean>((r) => setTimeout(() => r(false), 2000))]);
+    if (!setup.startsWith("failed: ") && answered) break;
     // Under the message: what the setup is doing right now (its log's latest line), or how long the start has taken.
     const working = setup === "installing" || setup === "updating" || setup === "checking";
     const secs = Math.round((Date.now() - began) / 1000);
-    const detail = working && inTauri ? await invoke<string>("setup_detail").catch(() => "")
-      : setup === "starting" && secs >= 3 ? `${secs} s` : "";
+    const line = (working || setup === "starting") && inTauri ? await invoke<string>("setup_detail").catch(() => "") : "";
+    const detail = setup === "starting" ? [line, secs >= 3 ? `${secs} s` : ""].filter(Boolean).join("  ·  ") : line;
     showEmpty(setup === "installing" ? "Setting up for first use: downloading the search engine (about 1.5 GB). This takes a few minutes and happens once."
       : setup === "updating" ? "Finishing the update: bringing the search engine in line with the new version…"
       : setup === "checking" ? "Checking the search engine…"
