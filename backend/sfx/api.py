@@ -99,14 +99,14 @@ def search(q: str = "", mode: str = "auto", category: str | None = None, source_
     the keywords. Used by the spotting script, which has both a few keywords and a description per cue."""
     f = _filters(category, source_id, min_duration, max_duration, channels, sample_rate,
                  collection_id, include_duplicates, sort, pitched, min_pitch, max_pitch)
-    limit, offset = max(1, min(limit, 500)), max(0, offset)
+    limit, offset = max(1, min(limit, 1000)), max(0, offset)
     with conn() as c:
         described = (meaning or "").strip() or q.strip()
         if mode != "keyword" and described and _semantic(c):
             qvec = qmodel.text(described)
             # Sorted by a property with a description given: the sounds that fit the description, in that order.
             if mode == "semantic" or (f.sort and (meaning or "").strip()):
-                res = searchmod.by_vector(c, qvec, f, searchmod.POOL, vindex)
+                res = searchmod.by_vector(c, qvec, f, max(searchmod.POOL, offset + limit), vindex)   # as deep as was asked for
                 res["results"] = res["results"][offset:offset + limit]
                 return res
             return searchmod.hybrid(c, q, f, limit, offset, vindex, qvec)
@@ -177,7 +177,7 @@ def facets():
 def files(ids: str):
     """Rows for the given ids (comma-separated), in that order. The chat assistant's picks are shown through this."""
     try:
-        wanted = [int(x) for x in ids.split(",") if x.strip()][:500]
+        wanted = [int(x) for x in ids.split(",") if x.strip()][:1000]
     except ValueError:
         raise HTTPException(400, "ids must be numbers separated by commas")
     with conn() as c:
