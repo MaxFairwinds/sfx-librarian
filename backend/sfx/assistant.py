@@ -47,8 +47,17 @@ attack. search_sounds can order by them (sort_by: loudest, quietest, brightest, 
 softest, longest, shortest) and filter on pitch (pitched, min_pitch_hz, max_pitch_hz). Use these for requests like \
 "the punchiest", "a low drone around 60 Hz", "something in A". An octave lower is half the Hz. Sorting replaces \
 ranking by relevance, so keep the query specific when you sort.
-- When you have picks, call show_sounds with their ids, best first. That puts them in the app's main list, where the \
-user can audition them and drag them into their DAW. Do this whenever you recommend sounds; the user cannot act on ids alone.
+- The user only sees what you put in the app's main list, where they audition sounds and drag them into their DAW. \
+There are two ways to fill it, and which one depends on what they asked for:
+  - They ask for a kind of sound ("prairie sounds", "door slams", "what wind do I have"): they want all of them, and \
+choosing among them is their job, not yours. Call show_all_matches with searches that cover the request (the obvious \
+keywords, synonyms as separate searches, and a `meaning` for sounds that fit without the word in their name). It \
+puts every match in the list and tells you how many there are and what they are made up of. Never cut such a \
+request down to a handful.
+  - They ask you to choose ("the best", "one that", "a few options for", a specific moment in their project): search, \
+compare, and call show_sounds with your picks, best first. Say how many other matches there are, so they can ask \
+for all of them.
+  When unsure which they mean, show all of them and point out the ones you would start with.
 - Only add sounds to a collection when the user asks you to.
 - my_activity lists the sounds the user actually dragged into their DAW or listened to lately, and says which of them \
 were your picks. Use it when they refer to what they used or liked before ("like the ones I used last time"), and \
@@ -99,7 +108,10 @@ when a new version is out.
 How to answer:
 - Refer to a sound by its id written as #123 followed by its name; the app turns #123 into a link that plays it.
 - Answer once. Never repeat or restate an answer you have already written in the same reply.
-- Be brief: a sentence or two, then at most a handful of picks with a few words each on why. No tables or headings.
+- Be brief in words, never in sounds. After show_all_matches: say how many sounds are in the list, then describe \
+what is in it in a few lines (the groups: by library, by kind of sound, mono/stereo/surround versions of the same \
+recording, lengths), and name a few to start with. After show_sounds: a sentence or two, then your picks with a few \
+words each on why. No tables or headings.
 - You only know what the tools return (names, descriptions, lengths, libraries, measured properties). You cannot \
 hear the audio, so say "described as" instead of claiming how something sounds, and never invent a sound or an id. \
 The measured properties are facts you may state. A description marked "suggested" was written by a model from the \
@@ -150,25 +162,33 @@ def _named(c, table: str, name: str, what: str) -> int:
     return row[0]
 
 
-def _search(a: dict) -> str:
+def _run_search(a: dict, mode: str, limit: int, offset: int = 0) -> dict:
+    """One search with the arguments of search_sounds; `mode` and `limit` are the caller's."""
     from . import api
     query, meaning = (a.get("query") or "").strip(), (a.get("meaning") or "").strip()
-    narrowed = any(a.get(k) for k in ("category", "library", "collection", "sort_by", "min_pitch_hz", "max_pitch_hz"))
-    if not query and not meaning and not narrowed:
-        raise ValueError("Give a query, a meaning, or both.")
     if a.get("sort_by") and a["sort_by"] not in search.SORTS:
         raise ValueError(f"sort_by must be one of: {', '.join(search.SORTS)}")
     with api.conn() as c:
         source = _named(c, "sources", a["library"], "library") if a.get("library") else None
         collection = _named(c, "collections", a["collection"], "collection") if a.get("collection") else None
     channels = {"mono": 1, "stereo": 2, "multichannel": 3}.get(a.get("channels") or "")
-    res = api.search(q=query, mode="auto" if query else "semantic", category=a.get("category") or None,
-                     source_id=source,
-                     min_duration=a.get("min_seconds"), max_duration=a.get("max_seconds"), channels=channels,
-                     sample_rate=None, collection_id=collection, include_duplicates=False,
-                     limit=max(1, min(int(a.get("limit") or 15), 40)), offset=max(0, int(a.get("offset") or 0)),
-                     meaning=meaning or None, sort=a.get("sort_by") or None, pitched=a.get("pitched"),
-                     min_pitch=a.get("min_pitch_hz"), max_pitch=a.get("max_pitch_hz"))
+    return api.search(q=query, mode=mode, category=a.get("category") or None, source_id=source,
+                      min_duration=a.get("min_seconds"), max_duration=a.get("max_seconds"), channels=channels,
+                      sample_rate=None, collection_id=collection, include_duplicates=False, limit=limit,
+                      offset=offset, meaning=meaning or None, sort=a.get("sort_by") or None,
+                      pitched=a.get("pitched"), min_pitch=a.get("min_pitch_hz"), max_pitch=a.get("max_pitch_hz"))
+
+
+_NARROWING = ("category", "library", "collection", "sort_by", "min_pitch_hz", "max_pitch_hz")
+
+
+def _search(a: dict) -> str:
+    query, meaning = (a.get("query") or "").strip(), (a.get("meaning") or "").strip()
+    narrowed = any(a.get(k) for k in _NARROWING)
+    if not query and not meaning and not narrowed:
+        raise ValueError("Give a query, a meaning, or both.")
+    res = _run_search(a, "auto" if query else "semantic", max(1, min(int(a.get("limit") or 15), 40)),
+                      max(0, int(a.get("offset") or 0)))
     if res["mode"] == "browse" and not narrowed:  # no keywords, and matching by meaning is not available
         raise ValueError("Matching by meaning is not available right now (no sounds are embedded yet, or the "
                          "model is still loading). Search with `query` keywords instead.")
@@ -179,7 +199,66 @@ def _search(a: dict) -> str:
     used = _dragged()
     lines = [_line(r) + (" | the user has dragged this into their DAW before" if r["id"] in used else "")
              for r in res["results"]]
-    return "\n".join(filter(None, [head, f"{res['total']} found, showing {len(lines)}:", *lines]))
+    more = (f"{res['total']} found, showing {len(lines)}. The user sees none of these until you call show_sounds "
+            "or show_all_matches." if res["total"] > len(lines) else f"{res['total']} found:")
+    return "\n".join(filter(None, [head, more, *lines]))
+
+
+ALL_SHOWN = 500   # as many as the app's list takes from the assistant in one go
+
+
+def _all_matches(a: dict) -> tuple[list[int], str]:
+    """Every sound that matches any of the given searches (the ids for the app's list), and what Claude is told:
+    how many, and what they are made up of, so it can describe the set without having read each row."""
+    searches = [x for x in (a.get("searches") or []) if isinstance(x, dict)]
+    if not searches:
+        raise ValueError("Give at least one search.")
+    rows: dict[int, dict] = {}
+    notes, beyond = [], 0
+    for one in searches:
+        query, meaning = (one.get("query") or "").strip(), (one.get("meaning") or "").strip()
+        if not query and not meaning and not any(one.get(k) for k in _NARROWING):
+            raise ValueError("Each search needs a query, a meaning, or both.")
+        found = 0
+        # Keywords: every match. Meaning: every sound the matching model counts as close.
+        for mode in (["keyword"] if query else []) + (["semantic"] if meaning else []) or ["keyword"]:
+            part = {**one, "meaning": None} if mode == "keyword" else {**one, "query": None}
+            res = _run_search(part, mode, ALL_SHOWN)
+            if mode == "semantic" and res["mode"] == "browse":
+                notes.append(f"matching by meaning was not available for {meaning!r}")
+                continue
+            if mode == "keyword" and res["mode"] not in ("all", "browse"):
+                continue   # nothing matches every word: near misses are not what "all of them" means
+            beyond += max(0, res["total"] - len(res["results"]))
+            found += res["total"]
+            for r in res["results"]:
+                rows.setdefault(r["id"], r)
+        notes.append(f"{' + '.join(filter(None, [query and repr(query), meaning and repr(meaning)])) or 'filters'}: {found}")
+    if not rows:
+        return [], "No sounds match any of these searches. " + "; ".join(notes)
+    shown = list(rows.values())[:ALL_SHOWN]
+    left_out = len(rows) - len(shown) + beyond
+
+    def tally(key) -> str:
+        n: dict[str, int] = {}
+        for r in shown:
+            n[key(r) or "(none)"] = n.get(key(r) or "(none)", 0) + 1
+        top = sorted(n.items(), key=lambda kv: -kv[1])
+        return "; ".join(f"{k} ({v})" for k, v in top[:25]) + (f"; and {len(top) - 25} more" if len(top) > 25 else "")
+
+    channels = lambda r: {1: "mono", 2: "stereo"}.get(r["channels"], f"{r['channels']} channels" if r["channels"] else "")
+    told = [
+        f"The app's list now shows {len(shown)} sounds: every match of these searches"
+        + (f", except about {left_out} more that did not fit (the list takes {ALL_SHOWN} from you at a time; "
+           "narrow the searches, or split them by library or category, to show the rest)." if left_out else "."),
+        "Per search (with overlaps): " + "; ".join(notes),
+        "By library: " + tally(lambda r: r["library"]),
+        "By category: " + tally(lambda r: " / ".join(x for x in (r["category"], r["subcategory"]) if x)),
+        "By channels: " + tally(channels),
+        "The first of them:",
+        *[_line(r) for r in shown[:25]],
+    ]
+    return [r["id"] for r in shown], "\n".join(told)
 
 
 def _similar(a: dict) -> str:
@@ -392,6 +471,21 @@ def _spot(a: dict, say, stop: threading.Event) -> str:
 _NUM, _STR, _IDS = {"type": "number"}, {"type": "string"}, {"type": "array", "items": {"type": "integer"}}
 
 
+_SEARCH_ARGS = {
+    "query": {**_STR, "description": "Keywords; every word must match. \"quoted phrase\", -exclude."},
+    "meaning": {**_STR, "description": "What the sound itself sounds like, in a short sentence."},
+    "category": {**_STR, "description": "Exact category name, from library_overview."},
+    "library": {**_STR, "description": "Exact library name, from library_overview."},
+    "collection": {**_STR, "description": "Only search inside this collection."},
+    "min_seconds": _NUM, "max_seconds": _NUM,
+    "channels": {"type": "string", "enum": ["mono", "stereo", "multichannel"]},
+    "sort_by": {"type": "string", "enum": list(search.SORTS),
+                "description": "Order by a measured property instead of relevance."},
+    "pitched": {"type": "boolean", "description": "true: only sounds with one clear pitch; false: only unpitched."},
+    "min_pitch_hz": _NUM, "max_pitch_hz": _NUM,
+}
+
+
 def _tools(emit):
     """The tool set for one conversation. `emit` sends an event to the chat window."""
     from claude_agent_sdk import tool
@@ -410,6 +504,15 @@ def _tools(emit):
             return _text("None of those ids exist.", error=True)
         emit({"type": "show", "ids": [r["id"] for r in rows], "title": (args.get("title") or "Assistant picks")[:80]})
         return _text(f"The app's list now shows these {len(rows)} sounds.")
+
+    async def show_all(args):
+        try:
+            ids, told = await asyncio.to_thread(_all_matches, args)
+        except (ValueError, HTTPException) as e:
+            return _text(str(getattr(e, "detail", e)), error=True)
+        if ids:
+            emit({"type": "show", "ids": ids, "title": (args.get("title") or "All matches")[:80]})
+        return _text(told, error=not ids)
 
     async def spot_video(args):
         global _spot_stop
@@ -430,21 +533,19 @@ def _tools(emit):
         return out
 
     return [
-        tool("search_sounds", "Search the user's sound libraries by keywords, by a description of the sound, or both.",
-             {"type": "object", "properties": {
-                 "query": {**_STR, "description": "Keywords; every word must match. \"quoted phrase\", -exclude."},
-                 "meaning": {**_STR, "description": "What the sound itself sounds like, in a short sentence."},
-                 "category": {**_STR, "description": "Exact category name, from library_overview."},
-                 "library": {**_STR, "description": "Exact library name, from library_overview."},
-                 "collection": {**_STR, "description": "Only search inside this collection."},
-                 "min_seconds": _NUM, "max_seconds": _NUM,
-                 "channels": {"type": "string", "enum": ["mono", "stereo", "multichannel"]},
-                 "sort_by": {"type": "string", "enum": list(search.SORTS),
-                             "description": "Order by a measured property instead of relevance."},
-                 "pitched": {"type": "boolean", "description": "true: only sounds with one clear pitch; false: only unpitched."},
-                 "min_pitch_hz": _NUM, "max_pitch_hz": _NUM,
+                tool("search_sounds", "Search the user's sound libraries by keywords, by a description of the sound, or both. "
+             "Returns a page of results for you to read; the user does not see them.",
+             {"type": "object", "properties": {**_SEARCH_ARGS,
                  "limit": {"type": "integer", "description": "How many to return (default 15, at most 40)."},
                  "offset": {"type": "integer", "description": "Skip this many, to see further results."}}})(wrap(_search)),
+        tool("show_all_matches", "Put every sound that matches one or more searches in the app's main list (up to "
+             f"{ALL_SHOWN}), without you choosing among them, and get back how many there are and what they are "
+             "made up of. For requests for a kind of sound (\"prairie sounds\", \"all the door slams\"). Give "
+             "several searches to cover synonyms; their results are combined.",
+             {"type": "object", "properties": {
+                 "searches": {"type": "array", "items": {"type": "object", "properties": _SEARCH_ARGS}},
+                 "title": {**_STR, "description": "A few words naming the list."}},
+              "required": ["searches", "title"]})(show_all),
         tool("similar_sounds", "Find sounds that sound like a given sound (compares the audio).",
              {"type": "object", "properties": {"sound_id": {"type": "integer"}, "limit": {"type": "integer"}},
               "required": ["sound_id"]})(wrap(_similar)),
@@ -498,7 +599,7 @@ def _activity(name: str, a: dict) -> str:
     return {"similar_sounds": f"Finding sounds like #{a.get('sound_id')}", "sound_details": "Reading details",
             "library_overview": "Looking over the libraries", "my_activity": "Checking what you used",
             "choose_file": "Waiting for you to choose a file",
-            "sounds_like_file": "Listening to the file and finding sounds like it", "spot_video": "Spotting the video", "show_sounds": "Putting picks in the list",
+            "sounds_like_file": "Listening to the file and finding sounds like it", "spot_video": "Spotting the video", "show_sounds": "Putting picks in the list", "show_all_matches": "Putting every match in the list",
             "add_to_collection": f"Adding to {a.get('collection')}"}.get(what, what)
 
 
