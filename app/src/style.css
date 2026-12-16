@@ -93,7 +93,8 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
 .dlg-head h2 { margin: 0; font-size: 16px; }
 .hint { color: var(--muted); margin: 6px 0 12px; }
 #lib-table { max-height: 56vh; overflow: auto; }
-.lt { display: grid; grid-template-columns: minmax(160px, 2fr) 70px 3fr; gap: 6px; align-items: center; padding: 3px 0; }
+.lt .todo { color: var(--accent); }
+.lt { display: grid; grid-template-columns: minmax(160px, 2fr) 70px 130px 3fr; gap: 6px; align-items: center; padding: 3px 0; }
 .lt.head { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; position: sticky; top: 0; background: var(--panel); }
 .lt > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lt input, .lt select { width: 100%; min-width: 0; }
