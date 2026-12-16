@@ -250,6 +250,7 @@ def cmd_serve(a):
     import fastapi  # noqa: F401  (the slow part of the imports)
     say("Opening the library index")
     from . import api
+    api.start_watching()
     say(f"Starting to answer on port {a.port} ({time.time() - t0:.0f} s so far)")
 
     uvicorn.run("sfx.api:app", host=config.HOST, port=a.port, log_level="warning" if a.quiet else "info")

@@ -434,7 +434,9 @@ def set_usage(body: Usage):
 
 # --- scan / status ------------------------------------------------------------------
 
-_scan = {"running": False, "phase": None, "root": None, "done": 0, "total": 0, "last": None, "error": None}
+# "auto": the scan was started by the app's own look for new files, not by the user.
+_scan = {"running": False, "phase": None, "root": None, "done": 0, "total": 0, "last": None, "error": None,
+         "auto": False}
 _scan_lock = threading.Lock()
 
 
@@ -457,21 +459,52 @@ def _run_scan():
 
 
 @app.post("/scan")
-def start_scan():
+def start_scan(auto: bool = False):
     with _scan_lock:
         if not _scan["running"]:
-            _scan.update(running=True, phase="starting", done=0, total=0)
+            _scan.update(running=True, phase="starting", done=0, total=0, auto=auto)
             threading.Thread(target=_run_scan, daemon=True).start()
+        elif not auto:
+            _scan["auto"] = False   # asked for while the app's own look is running: report it like any scan
     return _scan
+
+
+WATCH_FIRST, WATCH_EVERY = 30, 300   # seconds
+
+
+def start_watching():
+    """Look through the library folders for new, changed and removed files without being asked: shortly after
+    the start, then every few minutes. A look that finds nothing new only lists the folders (seconds for a
+    large library); what it does find is indexed and, once sound matching is built, added to it. Started by
+    `sfx serve` only, so a script that imports this module does not scan."""
+    def loop():
+        time.sleep(WATCH_FIRST)
+        while True:
+            if not _scan["running"]:
+                start_scan(auto=True)
+            time.sleep(WATCH_EVERY)
+    threading.Thread(target=loop, daemon=True).start()
+
+
+@app.get("/matching")
+def matching():
+    """Per library (source id): sounds in sound matching, waiting for it, and unreadable."""
+    with conn() as c:
+        return {"built": vectors.active_model(c) is not None, "libraries": vectors.coverage(c)}
 
 
 _embed = {"running": False, "phase": None, "done": 0, "total": 0, "error": None}
 _embed_stop = threading.Event()
+_embed_again = threading.Event()   # sounds arrived while a build was running: it took its list before they did
 
 
 def _run_embed():
     try:
-        vectors.embed_all(progress=_embed.update, stop=_embed_stop)
+        while True:
+            _embed_again.clear()
+            vectors.embed_all(progress=_embed.update, stop=_embed_stop)
+            if _embed_stop.is_set() or not _embed_again.is_set():
+                break
         _embed["error"] = None
     except Exception as e:  # surfaced through /status
         _embed["error"] = str(e)[:300]
@@ -481,7 +514,9 @@ def _run_embed():
 
 def _begin_embed():
     with _scan_lock:
-        if not _embed["running"]:
+        if _embed["running"]:
+            _embed_again.set()
+        else:
             _embed_stop.clear()
             _embed.update(running=True, phase="starting", done=0, total=0, error=None)
             threading.Thread(target=_run_embed, daemon=True).start()

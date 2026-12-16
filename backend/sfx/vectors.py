@@ -29,9 +29,26 @@ def counts(conn: sqlite3.Connection) -> dict:
     model = active_model(conn)
     total = conn.execute(
         "SELECT count(*) FROM files WHERE missing = 0 AND dup_of IS NULL AND error IS NULL").fetchone()[0]
-    done = conn.execute("SELECT count(*) FROM embeddings WHERE model = ? AND seg_start = ?",
-                        (model, FILE_VEC)).fetchone()[0] if model else 0
+    # Of those same files (duplicates and unreadable files are not counted on either side).
+    done = conn.execute(
+        """SELECT count(*) FROM files f JOIN embeddings e ON e.file_id = f.id AND e.model = ? AND e.seg_start = ?
+           WHERE f.missing = 0 AND f.dup_of IS NULL AND f.error IS NULL""", (model, FILE_VEC)).fetchone()[0] if model else 0
     return {"model": model, "embedded": done, "total": total}
+
+
+def coverage(conn: sqlite3.Connection) -> list[dict]:
+    """Per library: how many of its sounds are in sound matching, how many are waiting for the next build,
+    and how many could not be listened to (a file the audio reader cannot open)."""
+    model = active_model(conn) or ""
+    return [dict(r) for r in conn.execute(
+        """SELECT f.source_id AS id, count(*) AS total, count(e.file_id) AS matched,
+                  sum(e.file_id IS NULL AND x.file_id IS NOT NULL) AS unreadable,
+                  sum(e.file_id IS NULL AND x.file_id IS NULL) AS waiting
+           FROM files f
+           LEFT JOIN embeddings e ON e.file_id = f.id AND e.model = ? AND e.seg_start = ?
+           LEFT JOIN embed_errors x ON x.file_id = f.id AND x.model = ?
+           WHERE f.missing = 0 AND f.dup_of IS NULL AND f.error IS NULL GROUP BY f.source_id""",
+        (model, FILE_VEC, model))]
 
 
 # --- embed job -----------------------------------------------------------------

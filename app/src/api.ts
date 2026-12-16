@@ -41,7 +41,8 @@ export interface Status {
   embeddings: { model: string | null; embedded: number; total: number; ready: boolean; loading: boolean; error: string | null; read?: number; to_read?: number };
   files: number; roots: { id: number; path: string; source: string }[]; drag_icon: string;
   features: { measured: number; total: number }; suggestions: number;
-  scan: { running: boolean; phase: string | null; root: string | null; done: number; total: number; error: string | null };
+  scan: { running: boolean; phase: string | null; root: string | null; done: number; total: number; error: string | null;
+    /** Started by the app's own look for new files. */ auto?: boolean; last?: Record<string, number> | null };
   embed: { running: boolean; phase: string | null; done: number; total: number; error: string | null };
 }
 
@@ -93,6 +94,7 @@ export const api = {
   setUsage: (ids: number[], project: string, used = true) => req<{ changed: number }>("/usage", json("POST", { ids, project, used })),
   addRoot: (path: string) => req<{ id: number }>("/roots", json("POST", { path })),
   scan: () => req("/scan", json("POST")),
+  matching: () => req<{ built: boolean; libraries: { id: number; total: number; matched: number; waiting: number; unreadable: number }[] }>("/matching"),
   embed: (stop = false) => req(`/embed${stop ? "?stop=true" : ""}`, json("POST")),
   audioUrl: (id: number) => `${API}/file/${id}/audio`,
 };
