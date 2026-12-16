@@ -466,15 +466,26 @@ async function refreshFacets() {
   fillSelect(els.category, "All categories", facets.categories.map((c) => [c.name, `${c.name}  (${c.n.toLocaleString()})`]));
   fillSelect(els.library, "All libraries", facets.libraries.filter((l) => l.n).map((l) => [String(l.id), `${l.name}  (${l.n.toLocaleString()})`]));
   renderCollections();
-  if (els.libraries.open) renderLibraries();
+  if (els.libraries.open) void renderLibraries();
 }
 
-function renderLibraries() {
+async function renderLibraries() {
+  // Per library, how much of it sound matching covers; without it the column is left empty.
+  const m = await api.matching().catch(() => null);
+  const cover = new Map(m?.libraries.map((l) => [l.id, l]) ?? []);
+  const matched = (id: number) => {
+    const c = cover.get(id);
+    if (!m || !c) return "";
+    if (!m.built) return "not built";
+    const parts = [c.waiting ? `${c.waiting.toLocaleString()} waiting` : c.matched ? "all" : "",
+      c.unreadable ? `${c.unreadable.toLocaleString()} unreadable` : ""].filter(Boolean);
+    return `<span class="${c.waiting ? "todo" : ""}" title="${c.matched.toLocaleString()} of ${c.total.toLocaleString()} sounds are in sound matching">${parts.join(", ")}</span>`;
+  };
   const field = (l: Library, k: keyof Library, type = "text", ph = "") =>
     `<input data-id="${l.id}" data-k="${k}" type="${type}" value="${esc(l[k] ?? "")}" placeholder="${ph}" />`;
-  els.libTable.innerHTML = `<div class="lt head"><span>Library</span><span>Files</span><span>Notes</span></div>` +
+  els.libTable.innerHTML = `<div class="lt head"><span>Library</span><span>Files</span><span>Sound matching</span><span>Notes</span></div>` +
     facets.libraries.map((l) => `<div class="lt">
-      <span title="${esc(l.name)}">${esc(l.name)}</span><span>${l.n.toLocaleString()}</span>
+      <span title="${esc(l.name)}">${esc(l.name)}</span><span>${l.n.toLocaleString()}</span><span>${matched(l.id)}</span>
       ${field(l, "notes")}</div>`).join("") || `<p class="hint">No libraries yet. Add a folder below.</p>`;
 }
 
@@ -485,7 +496,7 @@ els.libTable.addEventListener("change", async (e) => {
   try { await api.patchSource(+t.dataset.id!, { [k]: t.value }); await refreshFacets(); void runSearch(); } catch (err) { toast((err as Error).message); }
 });
 
-let scanWasRunning = false, embedRunning = false;
+let scanWasRunning = false, embedRunning = false, embedWasRunning = false;
 // False until the backend answers; in the downloaded app that includes the first-launch setup.
 let ready = false;
 const NOT_READY = "SFX Librarian is still starting up. The first launch takes a few minutes; try again when the list appears.";
@@ -499,9 +510,13 @@ async function pollStatus() {
     const sc = s.scan;
     embedRunning = s.embed.running;
     $("lib-embed").textContent = embedRunning ? "Stop building sound matching" : "Build sound matching";
-    if (s.embed.running && !sc.running) {
+    // The app's own look for new files says nothing unless it finds some to index.
+    const scanning = sc.running && !(sc.auto && sc.phase !== "indexing");
+    if (embedRunning !== embedWasRunning && els.libraries.open) void renderLibraries();
+    embedWasRunning = embedRunning;
+    if (s.embed.running && !scanning) {
       els.scanStatus.textContent = s.embed.total ? `Listening to sounds: ${s.embed.done.toLocaleString()} / ${s.embed.total.toLocaleString()}` : "Preparing sound matching (the first time downloads a model)…";
-    } else if (sc.running) {
+    } else if (scanning) {
       const where = sc.root ? baseName(sc.root) : "";
       els.scanStatus.textContent = sc.phase === "indexing" ? `Indexing ${where}: ${sc.done.toLocaleString()} / ${sc.total.toLocaleString()}` : `Scanning ${where}…`;
     } else {
@@ -512,7 +527,12 @@ async function pollStatus() {
         // A few files can never be read, so "all" is never quite reached: stay quiet from 99% up.
         : em.embedded > 0 && em.embedded < em.total * 0.99 ? `Sound matching covers ${em.embedded.toLocaleString()} of ${em.total.toLocaleString()} sounds`
         : s.features.measured > 0 && s.features.measured < s.features.total * 0.99 ? `Measured ${s.features.measured.toLocaleString()} of ${s.features.total.toLocaleString()} sounds` : "";
-      if (scanWasRunning) { await refreshFacets(); void runSearch(); toast("Scan finished"); }
+    }
+    if (scanWasRunning && !sc.running) {
+      const n = sc.last ?? {}, added = (n.new ?? 0) + (n.updated ?? 0);
+      if (!sc.auto) { await refreshFacets(); void runSearch(); toast("Scan finished"); }
+      // Found by the app's own look: the list on screen is left as it is.
+      else if (added || n.missing || n.moved) { await refreshFacets(); if (added) toast(`${added.toLocaleString()} new ${added === 1 ? "sound" : "sounds"} added from your library folders`); }
     }
     scanWasRunning = sc.running;
     return true;
@@ -742,7 +762,7 @@ els.rate.addEventListener("dblclick", () => { els.rate.value = "1"; applyRate();
 els.reveal.addEventListener("click", () => { if (current) void revealRow(current).catch((e) => toast(e.message)); });
 
 $("btn-libraries").addEventListener("click", () => {
-  renderLibraries();
+  void renderLibraries();
   els.libraries.showModal();
 });
 $("lib-close").addEventListener("click", () => els.libraries.close());
