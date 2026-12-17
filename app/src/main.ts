@@ -598,6 +598,21 @@ const suggestions = initSuggest({
 const chat = initChat({
   selected: () => targets().map((r) => r.id),
   show: (ids, title) => setSimilar({ label: title, run: () => api.files(ids) }),
+  soundcraft: (folder) => void (async () => {
+    toast("Opening the session in SoundCraft…");
+    const report = (r: { problems: string[] }) => { if (r.problems.length) toast(`Opened in SoundCraft; ${r.problems.length} ${r.problems.length === 1 ? "step was" : "steps were"} skipped: ${r.problems[0]}`); };
+    try {
+      report(await api.soundcraftOpen(folder));
+    } catch (e) {
+      if (!/not found/.test((e as Error).message)) throw e;
+      // SoundCraft is not in the usual places: ask where it is, remember that, and carry on.
+      toast("SoundCraft was not found. Choose where it is.");
+      const { path } = await api.pickFile("app");
+      if (!path) return;
+      await api.soundcraftChoose(path);
+      report(await api.soundcraftOpen(folder));
+    }
+  })().catch((e) => toast(e.message)),
   play: (id) => {
     const i = results.findIndex((r) => r.id === id);
     if (i >= 0) { select(i, true); return; }

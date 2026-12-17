@@ -70,6 +70,36 @@ def find_cli() -> str | None:
     return None
 
 
+def app_program(path: str) -> str | None:
+    """The program to run for a chosen SoundCraft: the file itself, or the one inside a Mac .app."""
+    p = Path(path).expanduser()
+    if p.suffix == ".app" and p.is_dir():
+        inside = [x for x in (p / "Contents" / "MacOS").glob("*") if x.is_file()]
+        named = [x for x in inside if x.name.lower() == "soundcraft"]
+        p = (named or inside or [p])[0]
+    return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+
+
+def find_app(chosen: str | None = None) -> str | None:
+    """The SoundCraft app itself: the one the user chose, else SFX_SOUNDCRAFT_APP, else where its installers
+    put it (Applications on a Mac, ArtCraft's folder on Windows, PATH or an AppImage on Linux)."""
+    for given in (chosen, os.environ.get("SFX_SOUNDCRAFT_APP")):
+        if given and app_program(given):
+            return app_program(given)
+    local = os.environ.get("LOCALAPPDATA")
+    places = ["/Applications/SoundCraft.app", "~/Applications/SoundCraft.app"]
+    if local:
+        places += [str(Path(local) / "Programs" / "ArtCraft" / "SoundCraft" / name)
+                   for name in ("soundcraft.exe", "SoundCraft.exe")]
+    places += [shutil.which("soundcraft") or "", "/usr/bin/soundcraft", "/usr/local/bin/soundcraft", "~/.local/bin/soundcraft"]
+    for folder in ("~/Applications", "~", "~/Downloads", "~/Desktop"):
+        places += sorted((str(x) for x in Path(folder).expanduser().glob("[sS]ound[cC]raft*.AppImage")), reverse=True)
+    for place in places:
+        if place and app_program(place):
+            return app_program(place)
+    return None
+
+
 class Headless:
     """SoundCraft without a window: `soundcraft-cli mcp`, limited to the folders it is given."""
 
@@ -319,3 +349,51 @@ def send(sheet: dict, port: int, log=lambda s: None) -> list[str]:
         return build(sc, sheet, log)
     finally:
         sc.close()
+
+
+def session_path(out: Path) -> Path:
+    return out / SESSION_FOLDER / "spotting.scraft"
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def open_in_app(sheet: dict, out: Path, app: str, log=lambda s: None, wait: float = 90.0) -> tuple[Path, list[str]]:
+    """Opens the spotting session in the SoundCraft app, which stays open afterwards.
+
+    A session file that is already there (and newer than the cue sheet) is simply opened. Otherwise the app is
+    started with its control port, the session is built in it while the user watches, and saved: this needs
+    no soundcraft-cli, which SoundCraft's Mac download does not include.
+    """
+    import time
+
+    path = session_path(out)
+    quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    apart = {"creationflags": 0x00000008 | 0x00000200} if os.name == "nt" else {"start_new_session": True}
+    sheet_file = out / "cue_sheet.json"
+    if path.is_file() and (not sheet_file.is_file() or path.stat().st_mtime >= sheet_file.stat().st_mtime):
+        subprocess.Popen([app, str(path)], **quiet, **apart)
+        return path, []
+    port = _free_port()
+    proc = subprocess.Popen([app, "--control", str(port)], **quiet, **apart)
+    deadline, sc = time.time() + wait, None
+    while sc is None:
+        if proc.poll() is not None:
+            raise SoundCraftError("SoundCraft closed before it was ready. Open it once by hand to check that it starts.")
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            sc = Live(port)
+        except (OSError, SoundCraftError):
+            if time.time() > deadline:
+                raise SoundCraftError(f"SoundCraft did not answer within {wait:.0f} seconds of being started.")
+            time.sleep(0.5)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        problems = build(sc, sheet, log)
+        sc.run("session.save_as", {"path": str(path), "replace": True})
+    finally:
+        sc.close()
+    return path, problems

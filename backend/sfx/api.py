@@ -165,6 +165,64 @@ def pick_file(body: Pick):
         raise HTTPException(400, str(e))
 
 
+# --- SoundCraft ---------------------------------------------------------------------
+
+def _soundcraft_app(c) -> str | None:
+    from . import soundcraft
+    row = c.execute("SELECT value FROM settings WHERE key = 'soundcraft_app'").fetchone()
+    return soundcraft.find_app(row["value"] if row else None)
+
+
+@app.get("/soundcraft")
+def soundcraft_where():
+    """Where the SoundCraft app is: the one chosen with PUT, else found in the usual places; null if neither."""
+    with conn() as c:
+        return {"app": _soundcraft_app(c)}
+
+
+class AppPath(BaseModel):
+    path: str
+
+
+@app.put("/soundcraft")
+def soundcraft_choose(body: AppPath):
+    from . import soundcraft
+    if not soundcraft.app_program(body.path):
+        raise HTTPException(400, f"{os.path.basename(body.path.rstrip('/'))} is not a program that can be run.")
+    with conn() as c:
+        c.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('soundcraft_app', ?)", (body.path,))
+        c.commit()
+        return {"app": _soundcraft_app(c)}
+
+
+class Spotting(BaseModel):
+    folder: str   # the name of a folder in the app's spotting folder
+
+
+def open_in_soundcraft(folder: str) -> dict:
+    """Open a spotted video's session in the SoundCraft app (built there the first time). 404 when SoundCraft
+    is not found: the window then asks where it is."""
+    import json
+    from . import soundcraft
+    out = config.HOME / "spotting" / os.path.basename(folder)
+    if not (out / "cue_sheet.json").is_file():
+        raise HTTPException(400, "There is no spotted video of that name.")
+    with conn() as c:
+        program = _soundcraft_app(c)
+    if not program:
+        raise HTTPException(404, "SoundCraft was not found on this computer.")
+    try:
+        path, problems = soundcraft.open_in_app(json.loads((out / "cue_sheet.json").read_text()), out, program)
+    except (soundcraft.SoundCraftError, OSError) as e:
+        raise HTTPException(502, f"SoundCraft could not build the session: {e}")
+    return {"session": str(path), "problems": problems}
+
+
+@app.post("/soundcraft/open")
+def soundcraft_open(body: Spotting):
+    return open_in_soundcraft(body.folder)
+
+
 @app.get("/facets")
 def facets():
     with conn() as c:

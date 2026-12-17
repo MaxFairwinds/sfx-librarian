@@ -366,7 +366,7 @@ def run(path: str, out: str | None = None, screenplay: str | None = None, shot_l
     if session:
         log(f"  {session.relative_to(out_dir)}    SoundCraft session: video, markers, alternates on playlists")
     elif not soundcraft.find_cli():
-        log("  (no SoundCraft session: soundcraft-cli is not installed; set SFX_SOUNDCRAFT_CLI to its path)")
+        log("  (no SoundCraft session file yet: Open in SoundCraft in the app builds it, or install soundcraft-cli)")
     if copy_files:
         log("  candidates/                     the candidate sounds, named by timecode")
     if collection:

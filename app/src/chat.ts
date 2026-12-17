@@ -4,6 +4,8 @@ import { API } from "./api";
 export interface ChatHooks {
   /** Ids of the sounds selected in the main list; sent along so "this one" means something. */
   selected: () => number[];
+  /** Open a spotted video's session (the name of its spotting folder) in SoundCraft. */
+  soundcraft: (folder: string) => void;
   /** Put these sounds in the main list. */
   show: (ids: number[], title: string) => void;
   /** Play a sound the assistant mentioned. */
@@ -14,12 +16,13 @@ export interface ChatHooks {
   refresh: () => void;
 }
 
-interface Picks { ids: number[]; title: string }
+/** A list of sounds the assistant showed; with `soundcraft`, a spotted video (its folder) to open in SoundCraft instead. */
+interface Picks { ids: number[]; title: string; soundcraft?: string }
 interface Saved { role: "user" | "claude"; text: string; picks: Picks[]; error: string | null }
 interface ChatInfo { id: number; title: string; updated: number; hit?: string }
 
 type ChatEvent =
-  | { type: "chat"; id: number } | { type: "text"; text: string } | { type: "tool"; label: string } | { type: "show"; ids: number[]; title: string }
+  | { type: "chat"; id: number } | { type: "text"; text: string } | { type: "tool"; label: string } | { type: "show"; ids: number[]; title: string; soundcraft?: string }
   | { type: "refresh" } | { type: "done" } | { type: "error"; message: string };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -62,15 +65,15 @@ export function initChat(hooks: ChatHooks) {
     const el = document.createElement("button");
     el.className = "picks";
     el.dataset.list = String(lists.length - 1);
-    el.textContent = `Show in list: ${p.title} · ${p.ids.length} ${p.ids.length === 1 ? "sound" : "sounds"}`;
-    el.title = "Show these in the list again";
+    el.textContent = p.soundcraft ? `Open in SoundCraft: ${p.title}` : `Show in list: ${p.title} · ${p.ids.length} ${p.ids.length === 1 ? "sound" : "sounds"}`;
+    el.title = p.soundcraft ? "Open this video's session in SoundCraft: the video, a marker per cue, the candidates on tracks and the alternates on playlists" : "Show these in the list again";
     return el;
   };
   // A reply that names sounds (#123) gets a button for them too, so they can be listed even when the assistant
   // did not put them in the list itself. Not repeated when the reply already has a button for the same sounds.
   const named = (el: HTMLElement, text: string, picks: Picks[]) => {
     const ids = [...new Set([...text.matchAll(/#(\d+)\b/g)].map((m) => +m[1]))];
-    const same = (p: Picks) => p.ids.length === ids.length && ids.every((id) => p.ids.includes(id));
+    const same = (p: Picks) => !p.soundcraft && p.ids.length === ids.length && ids.every((id) => p.ids.includes(id));
     if (ids.length > 1 && !picks.some(same)) el.append(chip({ ids, title: "Sounds named in this reply" }));
   };
   const errEl = (msg: string) => { const el = document.createElement("div"); el.className = "err"; el.textContent = msg; return el; };
@@ -164,9 +167,9 @@ export function initChat(hooks: ChatHooks) {
       else if (ev.type === "text") { text += ev.text; body.innerHTML = rich(text); status.textContent = ""; }
       else if (ev.type === "tool") status.textContent = `${ev.label}…`;
       else if (ev.type === "show") {
-        shown.push({ ids: ev.ids, title: ev.title });
+        shown.push({ ids: ev.ids, title: ev.title, soundcraft: ev.soundcraft });
         reply.insertBefore(chip(shown[shown.length - 1]), status);
-        hooks.show(ev.ids, ev.title);
+        if (!ev.soundcraft) hooks.show(ev.ids, ev.title);
       } else if (ev.type === "refresh") hooks.refresh();
       else if (ev.type === "error") { fail(ev.message); void checkAccount(); }
       if (pinned) log.scrollTop = log.scrollHeight;
@@ -258,7 +261,7 @@ export function initChat(hooks: ChatHooks) {
   log.addEventListener("click", (e) => {
     const t = e.target as HTMLElement;
     if (t.dataset.play) hooks.play(+t.dataset.play);
-    else if (t.dataset.list) { const l = lists[+t.dataset.list]; hooks.show(l.ids, l.title); }
+    else if (t.dataset.list) { const l = lists[+t.dataset.list]; if (l.soundcraft) hooks.soundcraft(l.soundcraft); else hooks.show(l.ids, l.title); }
   });
   // A sound named in the chat drags out like a row of the list, whatever the list shows by now.
   log.addEventListener("dragstart", (e) => {

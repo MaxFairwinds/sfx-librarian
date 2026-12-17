@@ -67,7 +67,7 @@ to see what kind of sound they end up choosing. Search results also note sounds 
 Spotting a video:
 - When the user wants sounds for a video (a cut, a scene, a clip), use spot_video. It finds the shots, has Claude \
 look at still frames to list what needs sound (ambiences, effects, foley), searches the library for each cue, and \
-writes a cue sheet, markers and, when SoundCraft is installed, a SoundCraft session. It takes from under a minute to several minutes.
+writes a cue sheet and markers, and the session can then be opened in SoundCraft (open_in_soundcraft, or the button under your reply). It takes from under a minute to several minutes.
 - If they have not given the file's full path, call choose_file with kind "video" first: it opens a file picker \
 on their computer.
 - Before the first run on a video, tell the user in one sentence that still frames of it are sent to Anthropic to \
@@ -427,6 +427,18 @@ def _like_file(a: dict) -> str:
     return (f"The file itself measures: {own}\n" if own else "") + found
 
 
+def _spot_folder(video: str) -> str | None:
+    """The name of the spotting folder of a video (a path or a name), if it has been spotted."""
+    from . import spot
+    name = spot._safe(Path(os.path.expanduser(video.strip())).stem) if video.strip() else ""
+    return name if name and (config.HOME / "spotting" / name / "cue_sheet.json").is_file() else None
+
+
+def _latest_spot() -> str | None:
+    sheets = sorted((config.HOME / "spotting").glob("*/cue_sheet.json"), key=lambda p: p.stat().st_mtime)
+    return sheets[-1].parent.name if sheets else None
+
+
 def _spot(a: dict, say, stop: threading.Event) -> str:
     """Run the spotting pipeline on a video. `say(line)` reports progress; `stop` aborts at the next step."""
     from . import spot
@@ -471,7 +483,7 @@ def _spot(a: dict, say, stop: threading.Event) -> str:
         raise ValueError("Spotting did not finish:\n" + "\n".join(lines[-6:]))
     sheet = json.loads((out / "cue_sheet.json").read_text())
     report = [f"Spotted {Path(path).name}: {len(sheet['cues'])} cues. Every candidate is in the collection "
-              f"{collection!r}. Output folder: {out} (cue_sheet.csv, markers.mid, candidates/, and soundcraft/spotting.scraft when SoundCraft is installed).",
+              f"{collection!r}. Output folder: {out} (cue_sheet.csv, markers.mid, candidates/). The user has an Open in SoundCraft button under your reply, which builds the session (video, markers, candidates, alternates on playlists) in the SoundCraft app; open_in_soundcraft does the same when they ask in words.",
               "" if sheet["search_by_meaning"] else "Candidates were matched by keywords only.",
               "Cues (number, timecode, kind, title: candidates best first):"]
     for c in sheet["cues"]:
@@ -537,7 +549,26 @@ def _tools(emit):
             stop.set()
             raise
         emit({"type": "refresh"})
+        folder = _spot_folder(args.get("video") or "")
+        if folder:   # a button under the reply: the session opens in SoundCraft, now or from the saved chat
+            emit({"type": "show", "ids": [], "title": Path(args["video"]).name[:80], "soundcraft": folder})
         return out
+
+    async def open_soundcraft(args):
+        from . import api
+        folder = _spot_folder(args.get("video") or "") or _latest_spot()
+        if not folder:
+            return _text("No video has been spotted yet. Spot one first with spot_video.", error=True)
+        try:
+            made = await asyncio.to_thread(api.open_in_soundcraft, folder)
+        except HTTPException as e:
+            hint = (" Tell the user to click the Open in SoundCraft button under the spotting reply: it asks "
+                    "where SoundCraft is. It can be downloaded from https://github.com/storytold/soundcraft/releases."
+                    if e.status_code == 404 else "")
+            return _text(str(e.detail) + hint, error=True)
+        skipped = ("\nSkipped: " + "; ".join(made["problems"][:10])) if made["problems"] else ""
+        return _text(f"The session for {folder} is open in SoundCraft (saved as {made['session']}): the video, "
+                     f"a marker per cue, and each cue's candidates with the alternates on playlists.{skipped}")
 
     async def collect(args):
         out = await wrap(_collect)(args)
@@ -597,6 +628,10 @@ def _tools(emit):
              "drag them.", {"type": "object", "properties": {
                  "sound_ids": _IDS, "title": {**_STR, "description": "A few words naming the list."}},
                  "required": ["sound_ids", "title"]})(show),
+        tool("open_in_soundcraft", "Open a spotted video's session in the SoundCraft app (a free, open-source DAW): "
+             "the video, a marker per cue, each cue's best candidate on a track and the alternates on playlists. "
+             "Only when the user asks.", {"type": "object", "properties": {
+                 "video": {**_STR, "description": "The spotted video's name or path. Leave out for the latest one."}}})(open_soundcraft),
         tool("add_to_collection", "Add sounds to a collection, creating the collection if it does not exist. "
              "Only when the user asks.", {"type": "object", "properties": {"collection": _STR, "sound_ids": _IDS},
                                           "required": ["collection", "sound_ids"]})(collect),
@@ -611,7 +646,7 @@ def _activity(name: str, a: dict) -> str:
     return {"similar_sounds": f"Finding sounds like #{a.get('sound_id')}", "sound_details": "Reading details",
             "library_overview": "Looking over the libraries", "my_activity": "Checking what you used",
             "choose_file": "Waiting for you to choose a file",
-            "sounds_like_file": "Listening to the file and finding sounds like it", "spot_video": "Spotting the video", "show_sounds": "Putting picks in the list", "show_all_matches": "Putting every match in the list",
+            "sounds_like_file": "Listening to the file and finding sounds like it", "spot_video": "Spotting the video", "open_in_soundcraft": "Opening the session in SoundCraft", "show_sounds": "Putting picks in the list", "show_all_matches": "Putting every match in the list",
             "add_to_collection": f"Adding to {a.get('collection')}"}.get(what, what)
 
 
@@ -719,7 +754,7 @@ class Conversation:
         if event["type"] == "text":
             self.reply["text"] += event["text"]
         elif event["type"] == "show":
-            self.reply["picks"].append({"ids": event["ids"], "title": event["title"]})
+            self.reply["picks"].append({k: event[k] for k in ("ids", "title", "soundcraft") if k in event})
         elif event["type"] == "error":
             self.reply["error"] = event["message"]
 
