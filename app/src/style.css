@@ -60,6 +60,8 @@ kbd { background: var(--panel2); border: 1px solid var(--line); border-radius: 3
 .star { color: var(--line); text-align: center; }
 .star:hover { color: var(--muted); }
 .star.on { color: var(--accent); }
+.row.no > :not(.star) { opacity: .45; }
+.row.no .name { text-decoration: line-through; }
 #empty { position: absolute; inset: 60px 0 auto; text-align: center; color: var(--muted); padding: 0 40px; }
 #empty .detail { margin-top: 10px; font: 12px ui-monospace, Menlo, Consolas, monospace; opacity: .8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 

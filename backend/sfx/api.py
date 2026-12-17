@@ -98,29 +98,65 @@ def search(q: str = "", mode: str = "auto", category: str | None = None, source_
            channels: int | None = None, sample_rate: int | None = None, collection_id: int | None = None,
            include_duplicates: bool = False, limit: int = 100, offset: int = 0, meaning: str | None = None,
            sort: str | None = None, pitched: bool | None = None, min_pitch: float | None = None,
-           max_pitch: float | None = None, avoid: Annotated[list[str] | None, Query()] = None):
+           max_pitch: float | None = None, avoid: Annotated[list[str] | None, Query()] = None,
+           like: Annotated[list[int] | None, Query()] = None, unlike: Annotated[list[int] | None, Query()] = None):
     """sort: order by a measured property instead of relevance (loudest, quietest, brightest, darkest, highest,
     lowest, sharpest, softest, longest, shortest). pitched / min_pitch / max_pitch (Hz) filter on pitch.
     mode: auto (keywords + meaning when embeddings exist), keyword, or semantic (meaning only).
     meaning: optional sentence describing the sound; matched by CLAP in place of q, which then only supplies
     the keywords. Used by the spotting script, which has both a few keywords and a description per cue.
     avoid: what the sound must not be ("whoosh", "a creaking hinge"), repeatable. Sounds named so, and sounds
-    that sound like it, go to the end of the results, marked "avoid": true."""
+    that sound like it, go to the end of the results, marked "avoid": true.
+    like, unlike: ids of sounds that are right and wrong for this search, repeatable. The best matches are put in
+    an order that leans towards sounds like the first and away from sounds like the second (each row gets its
+    "lean": above 0 it moved up, below 0 down; vectors.VectorIndex.by_example), with the `unlike` sounds themselves last. Sounds the user turned
+    down in this same search (POST /judged with the search's words as `wanted`) count as `unlike` without being
+    given. Not applied when sorting by a property. A sound turned down in any search is marked "no": 1."""
     f = _filters(category, source_id, min_duration, max_duration, channels, sample_rate,
                  collection_id, include_duplicates, sort, pitched, min_pitch, max_pitch)
     limit, offset = max(1, min(limit, 1000)), max(0, offset)
     with conn() as c:
         described = (meaning or "").strip() or q.strip()
         last = _avoided(c, avoid, described)
+        turned_down = assistant.turned_down()
+        unlike = list(dict.fromkeys([*(unlike or []), *(assistant.turned_down_for(q.strip(), (meaning or "").strip()))]))
+        examples = bool(like or unlike) and not f.sort
+        if examples:
+            vindex.refresh(c)
+            examples = vindex.model is not None and not vindex.loading   # not while the vectors are being read
+        # With examples the whole pool of best matches is put in order before the page asked for is cut from it.
+        deep, whole = max(searchmod.POOL, offset + limit), examples
         if mode != "keyword" and described and _semantic(c):
             qvec = qmodel.text(described)
             # Sorted by a property with a description given: the sounds that fit the description, in that order.
             if mode == "semantic" or (f.sort and (meaning or "").strip()):
-                res = searchmod.by_vector(c, qvec, f, max(searchmod.POOL, offset + limit), vindex, last=last)   # as deep as was asked for
-                res["results"] = res["results"][offset:offset + limit]
-                return res
-            return searchmod.hybrid(c, q, f, limit, offset, vindex, qvec, last)
-        return searchmod.search(c, q, f, limit, offset, last)
+                res, whole = searchmod.by_vector(c, qvec, f, deep, vindex, last=last), True   # as deep as was asked for
+            else:
+                res = searchmod.hybrid(c, q, f, deep if examples else limit, 0 if examples else offset, vindex, qvec, last)
+        else:
+            res = searchmod.search(c, q, f, deep if examples else limit, 0 if examples else offset, last)
+        if examples:
+            res = _by_example(res, like or [], unlike, last)
+        if whole:
+            res["results"] = res["results"][offset:offset + limit]
+        for r in res["results"]:
+            if r["id"] in turned_down:
+                r["no"] = 1
+        return res
+
+
+def _by_example(res: dict, like: list[int], unlike: list[int], last: searchmod.Last | None) -> dict:
+    """A search's results in the order that leans towards the `like` sounds and away from the `unlike` ones."""
+    rows = res["results"]
+    got = vindex.by_example([r["id"] for r in rows], like, unlike)
+    if not got:
+        return res
+    for r in rows:
+        r["lean"] = round(got[r["id"]][1], 3)
+    gone = set(unlike)
+    rows = sorted(rows, key=lambda r: got[r["id"]][0])        # stable: sounds that lean neither way keep their order
+    rows = [r for r in rows if r["id"] not in gone] + [r for r in rows if r["id"] in gone]
+    return {**res, "results": last.mark(rows) if last else rows, "by_example": True}
 
 
 def _avoided(c, avoid: list[str] | None, described: str) -> searchmod.Last | None:
@@ -267,6 +303,10 @@ def files(ids: str):
     with conn() as c:
         found = searchmod.rows_by_id(c, wanted)
     rows = [found[i] for i in dict.fromkeys(wanted) if i in found]
+    no = assistant.turned_down()
+    for r in rows:
+        if r["id"] in no:
+            r["no"] = 1
     return {"total": len(rows), "mode": "browse", "results": rows}
 
 
@@ -365,7 +405,9 @@ class Inside(BaseModel):
 @app.post("/inside")
 def inside(r: Inside):
     """The separate sounds inside one recording (the takes in a file of many), or its 10-second stretches when it
-    runs on without a break: each with its measurements (hear.figures) and a line saying them in words. When
+    runs on without a break: each with its measurements (hear.measure: level, attack, lead-in, decay, energy by
+    band; depth, brightness and hardness out of 100; for a single hit how its tail ends: ring in seconds per
+    60 dB and tail "dry", "short" or "rings") and a line saying them in words. When
     sound matching is ready each part is also heard on its own by the matching model: "kinds" is what it sounds
     most like (vectors.KINDS), and with `meaning` or `avoid` it is rated against those descriptions ("match", and
     "avoid" with a score per thing to avoid), on the same scale as `similarity` in a search by meaning."""
@@ -770,8 +812,8 @@ def status():
     emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading or vindex.loading, error=qmodel.error,
                read=vindex.progress[0], to_read=vindex.progress[1])   # vectors read so far, while they load
     # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files; 6: saved chats; 7: chat search, /activity;
-    # 8: sort and pitch filters, /similar-file, /pick-file, suggestions).
-    return {"api": 8, "files": n, "roots": roots, "scan": _scan, "embed": _embed, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
+    # 8: sort and pitch filters, /similar-file, /pick-file, suggestions; 9: /judged, /search takes `like` and `unlike`).
+    return {"api": 9, "files": n, "roots": roots, "scan": _scan, "embed": _embed, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
             "embeddings": emb, "features": measured, "suggestions": waiting, "collections": _counts["collections"],
             "counted": _counts["counted"]}
 
