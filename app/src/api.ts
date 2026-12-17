@@ -41,6 +41,8 @@ export interface Status {
   embeddings: { model: string | null; embedded: number; total: number; ready: boolean; loading: boolean; error: string | null; read?: number; to_read?: number };
   files: number; roots: { id: number; path: string; source: string }[]; drag_icon: string;
   features: { measured: number; total: number }; suggestions: number;
+  /** Changes when any collection is added, renamed, removed or gains or loses sounds. Absent from older backends. */
+  collections?: string; counted?: boolean;
   scan: { running: boolean; phase: string | null; root: string | null; done: number; total: number; error: string | null;
     /** Started by the app's own look for new files. */ auto?: boolean; last?: Record<string, number> | null };
   embed: { running: boolean; phase: string | null; done: number; total: number; error: string | null };
@@ -68,11 +70,16 @@ export const api = {
   status: () => req<Status>("/status"),
   peaks: (id: number, signal?: AbortSignal) => req<{ duration: number; peaks: number[] }>(`/file/${id}/peaks`, { signal }),
   dragPath: (id: number) => req<{ path: string }>(`/file/${id}/drag`),
+  /** A WAV of just the part of a sound from `start` to `end` seconds, written to the cache; its path. */
+  regionPath: (id: number, start: number, end: number) => req<{ path: string }>("/export-region", json("POST", { file_id: id, start, end })),
   reveal: (id: number) => req(`/file/${id}/reveal`, json("POST")),
   /** Library sounds that sound like any audio file on this computer. */
   similarFile: (path: string) => req<SearchResult>("/similar-file", json("POST", { path, limit: 200 })),
   /** Opens the Mac's file picker; null when cancelled. */
-  pickFile: (kind: "audio" | "video" | "folder") => req<{ path: string | null }>("/pick-file", json("POST", { kind })),
+  /** Opens a spotted video's session in SoundCraft; fails with "not found" when the app does not know where SoundCraft is. */
+  soundcraftOpen: (folder: string) => req<{ session: string; problems: string[] }>("/soundcraft/open", json("POST", { folder })),
+  soundcraftChoose: (path: string) => req<{ app: string | null }>("/soundcraft", json("PUT", { path })),
+  pickFile: (kind: "audio" | "video" | "folder" | "app") => req<{ path: string | null }>("/pick-file", json("POST", { kind })),
   suggestions: (basis: string, state: string) =>
     req<{ summary: SuggestionSummary; rows: Suggestion[] }>(`/suggestions?basis=${basis}&state=${state}&limit=300`),
   suggestionsDo: (what: "apply" | "undo" | "reject", body: { ids?: number[]; basis?: string; min_score?: number }) =>

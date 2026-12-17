@@ -18,6 +18,22 @@ import numpy as np
 from . import db
 
 FILE_VEC = -1.0  # seg_start value marking the whole-file vector
+UNLIKE_Z, UNLIKE_OWN = 1.4, 0.5   # see VectorIndex.unlike
+
+# Kinds of sound the matching model is asked to choose between (QueryModel.kinds): which of these a sound, or one
+# hit inside a recording, sounds most like. Each is put to the model as "the sound of ...", the wording that
+# agreed most often with what files are called. Checked on the 18,900 files of a 119,000-sound library whose
+# name has exactly one of these words: the first choice is the same family of sound as the name says for about
+# half of them, and one of the first three for about seven in ten; most misses are near-synonyms (a whoosh
+# called a swish). So a hint about how something sounds, worth more where a name says nothing, never a fact.
+KINDS = ("a thud|a thump|a knock|a tap|a click|a snap|a crack|a slap|a smack|a pop|a bang|a boom|a clang|a clank|"
+         "a clink|a ding|a crunch|a crash|a smash|a splat|a squelch|a punch|a stomp|a footstep|a door slam|a gunshot|"
+         "an explosion|a whoosh|a swish|a rustle|a scrape|a squeak|a creak|a rattle|a jingle|rolling|dragging|sliding|"
+         "a zip|tearing|flapping|a whip crack|a hiss|a buzz|a hum|a rumble|a roar|crackling|sizzling|a drip|a splash|"
+         "pouring|gurgling|bubbling|water flowing|rain|wind|thunder|fire|an engine|a motor|traffic|a crowd|applause|"
+         "room tone|static|a beep|ringing|a bell|a chime|a whistle|a siren|an alarm|a tone|a drone|a musical note|"
+         "a drum hit|a cymbal|speech|a laugh|a scream|a cough|breathing|a sigh|a dog bark|a growl|a meow|a bird call|"
+         "insects|a howl").split("|")
 
 
 def active_model(conn: sqlite3.Connection) -> str | None:
@@ -330,12 +346,17 @@ class VectorIndex:
         hit = np.nonzero(self.ids == file_id)[0]
         return self.files[hit[0]] if len(hit) else None
 
-    def search(self, q: np.ndarray, allowed: np.ndarray | None = None, k: int = 200,
-               exclude: int | None = None) -> list[tuple[int, float, float | None]]:
-        """Best matches for a query vector: [(file_id, score, best_segment_start or None)].
-        A long file scores as its best 10-second window, so a detail inside an ambience can be found."""
-        if not len(self.ids):
-            return []
+    def vectors(self, file_ids: list[int]) -> dict[int, np.ndarray]:
+        """The whole-file vector of each of these sounds that has one."""
+        if not len(self.ids) or not file_ids:
+            return {}
+        want = np.asarray(file_ids, dtype=np.int64)
+        at = np.minimum(np.searchsorted(self.ids, want), len(self.ids) - 1)
+        return {int(i): self.files[k] for i, k in zip(want, at) if self.ids[k] == i}
+
+    def best(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Per sound, in the order of `ids`: how well its best 10-second window matches a query vector, and
+        where that window starts (-1 when the file as a whole matches best)."""
         scores = self.files @ q
         best_seg = np.full(len(scores), -1.0, dtype=np.float32)
         if len(self.segs):
@@ -346,6 +367,15 @@ class VectorIndex:
             scores = scores.copy()
             scores[rows] = s[order][better]
             best_seg[rows] = self.seg_start[order][better]
+        return scores, best_seg
+
+    def search(self, q: np.ndarray, allowed: np.ndarray | None = None, k: int = 200,
+               exclude: int | None = None) -> list[tuple[int, float, float | None]]:
+        """Best matches for a query vector: [(file_id, score, best_segment_start or None)].
+        A long file scores as its best 10-second window, so a detail inside an ambience can be found."""
+        if not len(self.ids):
+            return []
+        scores, best_seg = self.best(q)
         if allowed is not None:
             scores = np.where(np.isin(self.ids, allowed), scores, -np.inf)
         if exclude is not None:
@@ -355,6 +385,36 @@ class VectorIndex:
         top = top[np.argsort(-scores[top])]
         return [(int(self.ids[i]), float(scores[i]), float(best_seg[i]) if best_seg[i] >= 0 else None)
                 for i in top if np.isfinite(scores[i])]
+
+    def unlike(self, avoid: list[np.ndarray], wanted: np.ndarray | None = None) -> np.ndarray:
+        """Ids of the sounds that sound like one of the `avoid` descriptions (text vectors).
+
+        A score against a description only means something next to how the rest of the library scores against
+        it (a single word scores lower across the board than a sentence does), so each score is counted in
+        standard deviations from the library's mean. A sound is picked out when it stands UNLIKE_Z out for
+        something to avoid, less UNLIKE_OWN of how far it stands out for `wanted`: a sound that is clearly
+        the wanted thing has to be clearly the unwanted thing too.
+
+        Checked against the names in a library of 119,000 sounds, for 14 pairs (rain with and without
+        "thunder" in the name, doors with and without "creak", cars and "horn" ...): this picks out a little
+        over half of the sounds named as the thing to avoid, and one in ten of the others. It works well for
+        thunder, horns, creaking hinges and breaking glass, and hardly at all for "metal" or "whistling". So
+        callers move these sounds down a list; they do not remove them.
+        """
+        if not len(self.ids) or not avoid:
+            return np.zeros(0, dtype=np.int64)
+
+        def stands_out(v: np.ndarray) -> np.ndarray:
+            scores = self.best(v)[0]
+            if len(scores) < 1000:      # too few sounds to say what is usual here: what is usual in a big library
+                return scores / 0.10
+            return (scores - scores.mean()) / (scores.std() + 1e-9)
+
+        own = UNLIKE_OWN * stands_out(wanted) if wanted is not None else 0.0
+        out = np.zeros(len(self.ids), dtype=bool)
+        for v in avoid:
+            out |= stands_out(v) - own >= UNLIKE_Z
+        return self.ids[out]
 
 
 # --- query-side model (lives in the API process) -------------------------------------
@@ -410,6 +470,21 @@ class QueryModel:
                 self._cache.popitem(last=False)
             return v
 
+    def kinds(self, vecs: np.ndarray, top: int = 3) -> list[list[tuple[str, float]]]:
+        """For each audio vector, the kinds of sound (KINDS) it is closest to: [(word, score)], best first."""
+        if not len(vecs):
+            return []
+        with self._lock:
+            if getattr(self, "_kinds_for", None) != self.name:
+                self._kinds = np.concatenate([self.model.embed_text([f"the sound of {k}" for k in KINDS[i:i + 32]])
+                                              for i in range(0, len(KINDS), 32)])
+                self._kinds_for = self.name
+            labels = self._kinds
+        scores = np.asarray(vecs, dtype=np.float32) @ labels.T
+        order = np.argsort(-scores, axis=1)[:, :top]
+        word = lambda k: KINDS[k].split(" ", 1)[1] if KINDS[k].startswith(("a ", "an ")) else KINDS[k]
+        return [[(word(k), round(float(scores[i, k]), 2)) for k in row] for i, row in enumerate(order)]
+
     def audio(self, path: str, start: float | None = None, end: float | None = None) -> np.ndarray:
         from . import clap
 
@@ -418,3 +493,32 @@ class QueryModel:
             if not windows:
                 raise ValueError("empty selection")
             return clap.file_vectors(self.model, windows)[0]
+
+    def parts(self, path: str, spans: list[tuple[float, float]]) -> np.ndarray:
+        """One vector per (start, end) stretch of a file, in seconds: each stretch heard on its own, the way a
+        file holding nothing else would be. Up to one window of each stretch is heard."""
+        import soundfile as sf
+
+        from . import clap
+
+        waves = []
+        with sf.SoundFile(path) as f:
+            sr = f.samplerate
+            for start, end in spans:
+                a = max(0, min(f.frames, int(round(start * sr))))
+                b = max(a, min(f.frames, int(round(min(end, start + clap.WINDOW) * sr))))
+                f.seek(a)
+                x = clap._to_model_rate(f.read(b - a, dtype="float32", always_2d=True), sr) if b > a else np.zeros(0, np.float32)
+                if len(x) < clap.SR // 100:
+                    x = np.zeros(clap.SR // 100, dtype=np.float32)
+                # The model repeats a short sound to fill its window; without a fade, a stretch cut out of a
+                # running recording would click at every repeat.
+                fade = min(len(x) // 2, clap.SR // 400)
+                if fade > 1:
+                    ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+                    x[:fade] *= ramp
+                    x[-fade:] *= ramp[::-1]
+                waves.append(x)
+        with self._lock:
+            return np.concatenate([self.model.embed_audio(waves[i:i + 8]) for i in range(0, len(waves), 8)]) \
+                if waves else np.zeros((0, 512), dtype=np.float32)

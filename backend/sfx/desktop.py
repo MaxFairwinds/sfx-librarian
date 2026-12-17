@@ -18,7 +18,8 @@ AUDIO_TYPES = ["wav", "bwf", "aif", "aiff", "flac", "w64", "mp3", "ogg", "m4a", 
 MOVIE_TYPES = ["mov", "mp4", "m4v", "mxf", "avi", "mkv", "webm", "mpg", "mpeg"]
 PROMPTS = {"folder": "Choose a folder of sound effects to add as a library",
            "video": "Choose the video to spot",
-           "audio": "Choose a sound to match"}
+           "audio": "Choose a sound to match",
+           "app": "Choose the SoundCraft program"}
 
 
 def user() -> str:
@@ -50,8 +51,10 @@ def _mac_pick(kind: str) -> str | None:
     if kind == "folder":
         choose = f'choose folder with prompt "{PROMPTS[kind]}"'
     else:
-        types = '{"public.movie"}' if kind == "video" else '{"public.audio", "public.movie"}'
-        choose = f'choose file with prompt "{PROMPTS[kind]}" of type {types}'
+        types = ('{"com.apple.application-bundle"}' if kind == "app" else
+                 '{"public.movie"}' if kind == "video" else '{"public.audio", "public.movie"}')
+        where = ' default location (POSIX file "/Applications")' if kind == "app" else ""
+        choose = f'choose file with prompt "{PROMPTS[kind]}" of type {types}{where}'
     script = f'tell application "System Events"\nactivate\nset f to {choose}\nend tell\nreturn POSIX path of f'
     r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=600)
     if r.returncode != 0:
@@ -75,7 +78,8 @@ def _windows_pick(kind: str) -> str | None:
     else:
         movies = ";".join(f"*.{t}" for t in MOVIE_TYPES)
         sounds = ";".join(f"*.{t}" for t in AUDIO_TYPES)
-        types = f"Video|{movies}" if kind == "video" else f"Sound or video|{sounds};{movies}"
+        types = ("Programs|*.exe" if kind == "app" else
+                 f"Video|{movies}" if kind == "video" else f"Sound or video|{sounds};{movies}")
         body = (f"$d = New-Object System.Windows.Forms.OpenFileDialog -Property @{{Title = '{title}'; "
                 f"Filter = '{types}|All files|*.*'}}; if ($d.ShowDialog($top) -eq 'OK') {{ $d.FileName }}")
     r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", head + body], capture_output=True,
@@ -91,8 +95,8 @@ def _linux_pick(kind: str) -> str | None:
     patterns = " ".join(f"*.{t} *.{t.upper()}" for t in types)
     if shutil.which("zenity"):
         cmd = ["zenity", "--file-selection", f"--title={title}"]
-        cmd += ["--directory"] if kind == "folder" else [f"--file-filter=Sound or video | {patterns}",
-                                                        "--file-filter=All files | *"]
+        cmd += (["--directory"] if kind == "folder" else [] if kind == "app" else
+                [f"--file-filter=Sound or video | {patterns}", "--file-filter=All files | *"])
     elif shutil.which("kdialog"):
         cmd = ["kdialog", "--title", title]
         cmd += ["--getexistingdirectory", str(Path.home())] if kind == "folder" else [
