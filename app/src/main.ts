@@ -233,9 +233,12 @@ function applyRate() {
   els.rateLabel.textContent = `${rate.toFixed(2)}×  ${st >= 0 ? "+" : ""}${st.toFixed(1)} st`;
 }
 
+// Set while one part of a file is playing (a hit the assistant pointed at): playback stops there.
+let stopAt: number | null = null;
 function loadSound(r: Row, play: boolean) {
   current = r;
   heard = 0;
+  stopAt = null;
   audio.src = api.audioUrl(r.id);
   applyRate();
   audio.loop = els.loop.checked;
@@ -303,6 +306,7 @@ async function playFrom(t: number | null) {
 }
 
 function togglePlay() {
+  stopAt = null;
   if (!current) { if (results.length) select(Math.max(sel, 0), true); return; }
   if (audio.paused) void playFrom(audio.ended ? 0 : null);
   else audio.pause();
@@ -317,6 +321,7 @@ function tick() {
     if (heard >= Math.min(2, (wave.duration || 2) * 0.8)) { heard = -1; api.activity([current.id], "played"); }
   }
   heardAt = now;
+  if (stopAt !== null && current && !audio.paused && audio.currentTime >= stopAt) { audio.pause(); stopAt = null; }
   if (current) {
     wave.time = audio.currentTime;
     wave.draw();
@@ -325,7 +330,7 @@ function tick() {
   requestAnimationFrame(tick);
 }
 
-wave.onSeek = (t) => { if (current) { audio.currentTime = t; if (audio.paused && els.auto.checked) void playFrom(null); } };
+wave.onSeek = (t) => { stopAt = null; if (current) { audio.currentTime = t; if (audio.paused && els.auto.checked) void playFrom(null); } };
 audio.addEventListener("play", () => (els.play.textContent = "Pause"));
 audio.addEventListener("pause", () => (els.play.textContent = "Play"));
 audio.addEventListener("error", () => { if (current && audio.error) els.waveMsg.textContent = "This file cannot be played."; });
@@ -500,6 +505,7 @@ let scanWasRunning = false, embedRunning = false, embedWasRunning = false;
 // False until the backend answers; in the downloaded app that includes the first-launch setup.
 let ready = false;
 const NOT_READY = "SFX Librarian is still starting up. The first launch takes a few minutes; try again when the list appears.";
+let collectionsSeen: string | null = null;
 async function pollStatus() {
   try {
     const s = await api.status();
@@ -535,6 +541,11 @@ async function pollStatus() {
       else if (added || n.missing || n.moved) { await refreshFacets(); if (added) toast(`${added.toLocaleString()} new ${added === 1 ? "sound" : "sounds"} added from your library folders`); }
     }
     scanWasRunning = sc.running;
+    // Collections changed from outside this window (another program, the command line): show them.
+    if (s.counted && s.collections !== undefined) {
+      if (collectionsSeen !== null && s.collections !== collectionsSeen) void refreshFacets();
+      collectionsSeen = s.collections;
+    }
     return true;
   } catch {
     els.scanStatus.textContent = ready ? "Backend not running" : "" // while starting, the list area says what is happening;
@@ -597,7 +608,12 @@ const suggestions = initSuggest({
 // ---------------------------------------------------------------- assistant
 const chat = initChat({
   selected: () => targets().map((r) => r.id),
-  show: (ids, title) => setSimilar({ label: title, run: () => api.files(ids) }),
+  show: (ids, title, starts) => setSimilar({ label: title, run: async () => {
+    const res = await api.files(ids);
+    // The assistant pointed at one part of some of these files: they play from there.
+    if (starts) for (const r of res.results) if (starts[r.id] !== undefined) r.match_start = starts[r.id];
+    return res;
+  } }),
   soundcraft: (folder) => void (async () => {
     toast("Opening the session in SoundCraft…");
     const report = (r: { problems: string[] }) => { if (r.problems.length) toast(`Opened in SoundCraft; ${r.problems.length} ${r.problems.length === 1 ? "step was" : "steps were"} skipped: ${r.problems[0]}`); };
@@ -613,16 +629,19 @@ const chat = initChat({
       report(await api.soundcraftOpen(folder));
     }
   })().catch((e) => toast(e.message)),
-  play: (id) => {
+  play: (id, at, end) => {
+    // One part of the file (a hit the assistant pointed at): from `at`, and no further than `end`.
+    const part = () => { if (at !== undefined) { void playFrom(at); stopAt = end !== undefined && end > at ? end : null; } };
     const i = results.findIndex((r) => r.id === id);
-    if (i >= 0) { select(i, true); return; }
-    api.files([id]).then((res) => { if (res.results[0]) loadSound(res.results[0], true); else toast(`Sound #${id} is not in the index`); },
+    if (i >= 0) { select(i, at === undefined); part(); return; }
+    api.files([id]).then((res) => { if (res.results[0]) { loadSound(res.results[0], at === undefined); part(); } else toast(`Sound #${id} is not in the index`); },
       (e) => toast(e.message));
   },
-  drag: (id) => void (async () => {
+  drag: (id, at, end) => void (async () => {
     const r = results.find((x) => x.id === id) ?? (current?.id === id ? current : (await api.files([id])).results[0]);
     if (!r) { toast(`Sound #${id} is not in the index`); return; }
-    await dragOut(async () => [await dragPathFor(r)], [r]);
+    const part = at !== undefined && end !== undefined && end > at;
+    await dragOut(async () => [part ? (await api.regionPath(id, at, end)).path : await dragPathFor(r)], [r]);
   })().catch((e) => toast(e.message)),
   refresh: () => void refreshFacets(),
 });

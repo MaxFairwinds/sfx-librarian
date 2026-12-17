@@ -6,23 +6,24 @@ export interface ChatHooks {
   selected: () => number[];
   /** Open a spotted video's session (the name of its spotting folder) in SoundCraft. */
   soundcraft: (folder: string) => void;
-  /** Put these sounds in the main list. */
-  show: (ids: number[], title: string) => void;
-  /** Play a sound the assistant mentioned. */
-  play: (id: number) => void;
-  /** Drag a sound the assistant mentioned out of the app, as its file. */
-  drag: (id: number) => void;
+  /** Put these sounds in the main list. `starts` says, per sound id, where in the file the part the assistant means begins. */
+  show: (ids: number[], title: string, starts?: Record<string, number>) => void;
+  /** Play a sound the assistant mentioned: from `at` seconds in, and no further than `end`, when it pointed at one part of the file. */
+  play: (id: number, at?: number, end?: number) => void;
+  /** Drag a sound the assistant mentioned out of the app: its file, or just the part from `at` to `end`. */
+  drag: (id: number, at?: number, end?: number) => void;
   /** Collections changed. */
   refresh: () => void;
 }
 
 /** A list of sounds the assistant showed; with `soundcraft`, a spotted video (its folder) to open in SoundCraft instead. */
-interface Picks { ids: number[]; title: string; soundcraft?: string }
+interface Picks { ids: number[]; title: string; soundcraft?: string; starts?: Record<string, number> }
 interface Saved { role: "user" | "claude"; text: string; picks: Picks[]; error: string | null }
 interface ChatInfo { id: number; title: string; updated: number; hit?: string }
 
 type ChatEvent =
-  | { type: "chat"; id: number } | { type: "text"; text: string } | { type: "tool"; label: string } | { type: "show"; ids: number[]; title: string; soundcraft?: string }
+  | { type: "chat"; id: number } | { type: "text"; text: string } | { type: "tool"; label: string }
+  | { type: "show"; ids: number[]; title: string; soundcraft?: string; starts?: Record<string, number> }
   | { type: "refresh" } | { type: "done" } | { type: "error"; message: string };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -30,10 +31,23 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 const post = (path: string, body?: unknown) =>
   fetch(API + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
 
-/** Claude's text, with #123 turned into a link that plays that sound (and drags out as its file) and **bold** kept. */
+const clock = (t: number) => `${Math.floor(t / 60)}:${(t % 60).toFixed(2).padStart(5, "0")}`;
+/** Text with #123 turned into a link that plays that sound (and drags out as its file).
+ *  #123@12.4 is one sound inside the file, starting 12.4 seconds in: its link plays from there. With an end,
+ *  #123@12.4-12.9, it plays just that part and drags out as just that part. */
+const linked = (text: string) =>
+  text.split(/(#\d+(?:@\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?)?\b)/).map((part, i) => {
+    if (i % 2 === 0) return esc(part);
+    const [id, span] = part.slice(1).split("@");
+    if (!span) return `<a data-play="${id}" draggable="true" title="Click to play. Drag it into your DAW.">${part}</a>`;
+    const [at, end] = span.split("-");
+    return end && +end > +at
+      ? `<a data-play="${id}" data-at="${at}" data-end="${end}" draggable="true" title="Click to play just this part. Drag it into your DAW as just this part.">#${id} at ${clock(+at)}</a>`
+      : `<a data-play="${id}" data-at="${at}" draggable="true" title="Click to play from here. Drag it into your DAW (the whole file).">#${id} at ${clock(+at)}</a>`;
+  }).join("");
+/** Claude's text: sounds linked, **bold** kept. A sound named in bold is still a link. */
 const rich = (text: string) =>
-  text.split(/(#\d+\b|\*\*[^*\n]+\*\*)/).map((part, i) =>
-    i % 2 === 0 ? esc(part) : part[0] === "#" ? `<a data-play="${part.slice(1)}" draggable="true" title="Click to play. Drag it into your DAW.">${part}</a>` : `<b>${esc(part.slice(2, -2))}</b>`).join("");
+  text.split(/(\*\*[^*\n]+\*\*)/).map((part, i) => (i % 2 === 0 ? linked(part) : `<b>${linked(part.slice(2, -2))}</b>`)).join("");
 
 export function initChat(hooks: ChatHooks) {
   const panel = $("chat"), log = $("chat-log"), input = $<HTMLTextAreaElement>("chat-input"), send = $<HTMLButtonElement>("chat-send");
@@ -167,9 +181,9 @@ export function initChat(hooks: ChatHooks) {
       else if (ev.type === "text") { text += ev.text; body.innerHTML = rich(text); status.textContent = ""; }
       else if (ev.type === "tool") status.textContent = `${ev.label}…`;
       else if (ev.type === "show") {
-        shown.push({ ids: ev.ids, title: ev.title, soundcraft: ev.soundcraft });
+        shown.push({ ids: ev.ids, title: ev.title, soundcraft: ev.soundcraft, starts: ev.starts });
         reply.insertBefore(chip(shown[shown.length - 1]), status);
-        if (!ev.soundcraft) hooks.show(ev.ids, ev.title);
+        if (!ev.soundcraft) hooks.show(ev.ids, ev.title, ev.starts);
       } else if (ev.type === "refresh") hooks.refresh();
       else if (ev.type === "error") { fail(ev.message); void checkAccount(); }
       if (pinned) log.scrollTop = log.scrollHeight;
@@ -260,15 +274,16 @@ export function initChat(hooks: ChatHooks) {
   });
   log.addEventListener("click", (e) => {
     const t = e.target as HTMLElement;
-    if (t.dataset.play) hooks.play(+t.dataset.play);
-    else if (t.dataset.list) { const l = lists[+t.dataset.list]; if (l.soundcraft) hooks.soundcraft(l.soundcraft); else hooks.show(l.ids, l.title); }
+    const num = (v?: string) => (v === undefined ? undefined : +v);
+    if (t.dataset.play) hooks.play(+t.dataset.play, num(t.dataset.at), num(t.dataset.end));
+    else if (t.dataset.list) { const l = lists[+t.dataset.list]; if (l.soundcraft) hooks.soundcraft(l.soundcraft); else hooks.show(l.ids, l.title, l.starts); }
   });
   // A sound named in the chat drags out like a row of the list, whatever the list shows by now.
   log.addEventListener("dragstart", (e) => {
     const t = e.target as HTMLElement;
     if (!t.dataset?.play) return;
     e.preventDefault(); // replace the web drag with a native file drag
-    hooks.drag(+t.dataset.play);
+    hooks.drag(+t.dataset.play, t.dataset.at === undefined ? undefined : +t.dataset.at, t.dataset.end === undefined ? undefined : +t.dataset.end);
   });
   $("chat-new").addEventListener("click", async () => {
     await post("/chat/reset").catch(() => null);

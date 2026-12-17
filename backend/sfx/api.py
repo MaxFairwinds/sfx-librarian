@@ -5,14 +5,15 @@ import os
 import threading
 import time
 from contextlib import contextmanager
+from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import assistant, audio, config, curate, db, desktop, features, ingest, suggest, vectors
+from . import assistant, audio, config, curate, db, desktop, features, hear, ingest, suggest, vectors
 from . import search as searchmod
 
 app = FastAPI(title="SFX Librarian", docs_url="/api-docs")
@@ -32,6 +33,12 @@ def _semantic(c) -> bool:
     """True when vector search can run right now. Starts loading the model if there are vectors to search."""
     vindex.refresh(c)
     return len(vindex) > 0 and qmodel.ensure(vindex.model)
+
+
+def _hears(c) -> bool:
+    """True when the matching model can be put to a sound right now; starts loading it otherwise. Hearing one
+    sound takes the model alone, not the library's vectors, so this does not wait for those to be read."""
+    return qmodel.ensure(vectors.active_model(c))
 
 
 @contextmanager
@@ -91,26 +98,45 @@ def search(q: str = "", mode: str = "auto", category: str | None = None, source_
            channels: int | None = None, sample_rate: int | None = None, collection_id: int | None = None,
            include_duplicates: bool = False, limit: int = 100, offset: int = 0, meaning: str | None = None,
            sort: str | None = None, pitched: bool | None = None, min_pitch: float | None = None,
-           max_pitch: float | None = None):
+           max_pitch: float | None = None, avoid: Annotated[list[str] | None, Query()] = None):
     """sort: order by a measured property instead of relevance (loudest, quietest, brightest, darkest, highest,
     lowest, sharpest, softest, longest, shortest). pitched / min_pitch / max_pitch (Hz) filter on pitch.
     mode: auto (keywords + meaning when embeddings exist), keyword, or semantic (meaning only).
     meaning: optional sentence describing the sound; matched by CLAP in place of q, which then only supplies
-    the keywords. Used by the spotting script, which has both a few keywords and a description per cue."""
+    the keywords. Used by the spotting script, which has both a few keywords and a description per cue.
+    avoid: what the sound must not be ("whoosh", "a creaking hinge"), repeatable. Sounds named so, and sounds
+    that sound like it, go to the end of the results, marked "avoid": true."""
     f = _filters(category, source_id, min_duration, max_duration, channels, sample_rate,
                  collection_id, include_duplicates, sort, pitched, min_pitch, max_pitch)
     limit, offset = max(1, min(limit, 1000)), max(0, offset)
     with conn() as c:
         described = (meaning or "").strip() or q.strip()
+        last = _avoided(c, avoid, described)
         if mode != "keyword" and described and _semantic(c):
             qvec = qmodel.text(described)
             # Sorted by a property with a description given: the sounds that fit the description, in that order.
             if mode == "semantic" or (f.sort and (meaning or "").strip()):
-                res = searchmod.by_vector(c, qvec, f, max(searchmod.POOL, offset + limit), vindex)   # as deep as was asked for
+                res = searchmod.by_vector(c, qvec, f, max(searchmod.POOL, offset + limit), vindex, last=last)   # as deep as was asked for
                 res["results"] = res["results"][offset:offset + limit]
                 return res
-            return searchmod.hybrid(c, q, f, limit, offset, vindex, qvec)
-        return searchmod.search(c, q, f, limit, offset)
+            return searchmod.hybrid(c, q, f, limit, offset, vindex, qvec, last)
+        return searchmod.search(c, q, f, limit, offset, last)
+
+
+def _avoided(c, avoid: list[str] | None, described: str) -> searchmod.Last | None:
+    """The sounds a search moves to the end: those named as something in `avoid` and, when sound matching is
+    ready, those that sound like it."""
+    terms = [" ".join(a.split())[:200] for a in avoid or [] if isinstance(a, str) and a.strip()][:8]
+    if not terms:
+        return None
+    ids: set[int] = set()
+    for t in terms:
+        ids.update(searchmod.named(c, t))
+    if _semantic(c):
+        # "the sound of ..." because that is how the model was taught to read a label; a bare word scores lower.
+        ids.update(int(i) for i in vindex.unlike([qmodel.text(f"the sound of {t}") for t in terms],
+                                                 qmodel.text(described) if described else None))
+    return searchmod.Last(c, ids)
 
 
 @app.get("/similar")
@@ -307,6 +333,105 @@ def file_drag(file_id: int):
     with conn() as c:
         path = _on_disk(_file(c, file_id))
     return {"path": audio.drag_path(file_id, path)}
+
+
+# --- looking inside a sound ---------------------------------------------------------
+
+def _sound(c, file_id: int | None, path: str | None) -> str:
+    """Where the audio of an indexed sound, or of any file on this computer, can be read."""
+    if file_id is not None:
+        return _on_disk(_file(c, file_id))
+    if not (path or "").strip():
+        raise HTTPException(400, "Give file_id, or the path of a file.")
+    full = os.path.realpath(os.path.expanduser(path.strip()))
+    if not os.path.isfile(full):
+        raise HTTPException(404, f"There is no file at {full}")
+    try:
+        return audio.readable(full)
+    except Exception as e:
+        raise HTTPException(400, f"Could not read {os.path.basename(full)} as audio: {str(e)[:200]}")
+
+
+class Inside(BaseModel):
+    file_id: int | None = None
+    path: str | None = None      # a file outside the library, instead of file_id
+    meaning: str | None = None   # rate each part against this description of a sound
+    avoid: list[str] = []        # and against these
+    start: float | None = None
+    end: float | None = None
+    limit: int = 24
+
+
+@app.post("/inside")
+def inside(r: Inside):
+    """The separate sounds inside one recording (the takes in a file of many), or its 10-second stretches when it
+    runs on without a break: each with its measurements (hear.figures) and a line saying them in words. When
+    sound matching is ready each part is also heard on its own by the matching model: "kinds" is what it sounds
+    most like (vectors.KINDS), and with `meaning` or `avoid` it is rated against those descriptions ("match", and
+    "avoid" with a score per thing to avoid), on the same scale as `similarity` in a search by meaning."""
+    with conn() as c:
+        path = _sound(c, r.file_id, r.path)
+        ready = _hears(c)
+    try:
+        found = hear.find_parts(path, r.start, r.end, max(1, min(r.limit, hear.MAX_PARTS)))
+        parts = hear.measure(path, found["parts"])
+    except Exception as e:
+        raise HTTPException(415, f"cannot read: {str(e)[:200]}")
+    meaning = " ".join((r.meaning or "").split())
+    avoid = [" ".join(a.split())[:200] for a in r.avoid if a.strip()][:8]
+    heard = bool(parts) and ready
+    if heard:
+        vecs = qmodel.parts(path, [(p["start"], p["end"]) for p in parts])
+        kinds = qmodel.kinds(vecs)
+        for i, p in enumerate(parts):
+            if "level" not in p:
+                continue   # silence has nothing to rate
+            p["kinds"] = kinds[i]
+            if meaning:
+                p["match"] = round(float(vecs[i] @ qmodel.text(meaning)), 3)
+            if avoid:
+                p["avoid"] = {a: round(float(vecs[i] @ qmodel.text(f"the sound of {a}")), 3) for a in avoid}
+    for p in parts:
+        p["words"] = hear.in_words(p)
+    return {**found, "parts": parts, "heard": heard,
+            "note": None if heard else "Measured only: the parts could not be put to the sound-matching model "
+                                       "(it is not built, or still loading), so they have no kinds or ratings."}
+
+
+def _picture(path: str, start: float | None, end: float | None, numbered: bool) -> Response:
+    try:
+        parts = hear.find_parts(path, start, end)["parts"] if numbered else None
+        return Response(hear.picture(path, start, end, parts), media_type="image/png",
+                        headers={"Cache-Control": "no-store"})
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(415, f"cannot read: {str(e)[:200]}")
+
+
+@app.get("/file/{file_id}/picture")
+def file_picture(file_id: int, start: float | None = None, end: float | None = None, numbered: bool = True):
+    """A PNG of a sound, or of [start, end] seconds of it: waveform, level in dB, and a spectrogram (30 Hz to
+    20 kHz on a logarithmic scale, brighter for louder). With `numbered`, the separate sounds found in it are
+    marked along the top with the numbers /inside gives them."""
+    with conn() as c:
+        path = _sound(c, file_id, None)
+    return _picture(path, start, end, numbered)
+
+
+class PictureOf(BaseModel):
+    path: str
+    start: float | None = None
+    end: float | None = None
+    numbered: bool = True
+
+
+@app.post("/picture")
+def picture_of(r: PictureOf):
+    """The same picture for any audio file on this computer."""
+    with conn() as c:
+        path = _sound(c, None, r.path)
+    return _picture(path, r.start, r.end, r.numbered)
 
 
 class Region(BaseModel):
@@ -604,7 +729,7 @@ def whoami():
 # read at the same time, that can take a minute, and the window asks for /status twice a second. So the counts
 # are taken in the background and /status answers at once with the latest ones (zeros until the first are in).
 _counts = {"files": 0, "roots": [], "emb": {"model": None, "embedded": 0, "total": 0},
-           "features": {"measured": 0, "total": 0}, "suggestions": 0, "counted": False}
+           "features": {"measured": 0, "total": 0}, "suggestions": 0, "collections": "", "counted": False}
 _counting = threading.Lock()
 _counted_at = 0.0
 
@@ -620,6 +745,10 @@ def _count():
                 "emb": vectors.counts(c),
                 "features": features.counts(c),
                 "suggestions": c.execute("SELECT count(*) FROM suggestions WHERE state IN ('new', 'applied')").fetchone()[0],
+                # Changes whenever a collection is added, renamed, removed, filled or emptied, by the window or by anything else.
+                "collections": "|".join(f"{r[0]}:{r[1]}:{r[2]}" for r in c.execute(
+                    """SELECT c.id, c.name, (SELECT count(*) FROM collection_items i WHERE i.collection_id = c.id)
+                       FROM collections c ORDER BY c.id""")),
                 "counted": True,
             }
         _counts.update(fresh)
@@ -643,7 +772,8 @@ def status():
     # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files; 6: saved chats; 7: chat search, /activity;
     # 8: sort and pitch filters, /similar-file, /pick-file, suggestions).
     return {"api": 8, "files": n, "roots": roots, "scan": _scan, "embed": _embed, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
-            "embeddings": emb, "features": measured, "suggestions": waiting, "counted": _counts["counted"]}
+            "embeddings": emb, "features": measured, "suggestions": waiting, "collections": _counts["collections"],
+            "counted": _counts["counted"]}
 
 
 # --- suggested details ----------------------------------------------------------

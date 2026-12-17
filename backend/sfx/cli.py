@@ -135,6 +135,27 @@ def cmd_search(a):
         print(f"{r['id']:>7}  {_fmt_dur(r['duration'])}  {(r['category'] or ''):<14.14}  {r['name'][:70]:<70}  {r['library']}")
 
 
+def cmd_hear(a):
+    """What stands in for hearing, in the terminal: the separate sounds in a recording, each with what the
+    matching model hears it as and its measurements, and a picture of it when asked for."""
+    from fastapi import HTTPException
+    from . import api, assistant, hear
+    which = {"sound_id": int(a.sound)} if a.sound.isdigit() else {"path": os.path.expanduser(a.sound)}
+    try:
+        with api.conn() as c:
+            path = api._sound(c, which.get("sound_id"), which.get("path"))
+            while not api._hears(c) and api.qmodel.loading:   # the matching model takes some seconds to load
+                time.sleep(0.5)
+        print(assistant._inside({**which, "start_seconds": a.start, "end_seconds": a.end, "meaning": a.meaning,
+                                 "not_like": a.not_like, "limit": a.limit}, links=False))
+        if a.picture:
+            with open(a.picture, "wb") as f:
+                f.write(hear.picture(path, a.start, a.end, hear.find_parts(path)["parts"]))
+            print(f"Picture (waveform, level, spectrogram; the numbers along the top are the ones above): {a.picture}")
+    except (ValueError, HTTPException) as e:
+        sys.exit(str(getattr(e, "detail", e)))
+
+
 def cmd_stats(a):
     with db.connect() as conn:
         n, dur, size = conn.execute(
@@ -291,6 +312,17 @@ def main():
     s = sub.add_parser("search", help="search from the terminal")
     s.add_argument("query", nargs="+"); s.add_argument("--limit", type=int, default=20)
     s.set_defaults(fn=cmd_search)
+    s = sub.add_parser("hear", help="the separate sounds inside a recording: what each sounds most like, its "
+                                    "measurements, and a picture")
+    s.add_argument("sound", help="the path of an audio file, or the number of a sound in the library")
+    s.add_argument("--from", dest="start", type=float, metavar="SECONDS", help="only from here")
+    s.add_argument("--to", dest="end", type=float, metavar="SECONDS", help="and up to here")
+    s.add_argument("--meaning", help="rate each part against this description of how a sound sounds")
+    s.add_argument("--not-like", action="append", default=[], metavar="WHAT",
+                   help="and against what it must not be (repeatable)")
+    s.add_argument("--limit", type=int, default=24, help="how many parts at most, the loudest (default 24)")
+    s.add_argument("--picture", metavar="PNG", help="also write a picture of it to this file")
+    s.set_defaults(fn=cmd_hear)
     s = sub.add_parser("stats", help="index totals per library"); s.set_defaults(fn=cmd_stats)
     s = sub.add_parser("analyze", help="measure level, pitch, brightness and attack of every sound; resumable")
     s.add_argument("--limit", type=int, help="measure at most this many files in this run")

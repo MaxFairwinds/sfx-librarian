@@ -125,18 +125,69 @@ def build_match(q: str, joiner: str = " AND ") -> str | None:
     return expr
 
 
+class Last:
+    """Sounds to list after all the others in a search: the ones named as, or sounding like, something the
+    search was told to avoid. They are moved down and marked, not removed (see vectors.VectorIndex.unlike for
+    how sure the sounding-like part is). Belongs to one connection: the ids are put in a temporary table there,
+    so that keyword searches can order by them."""
+
+    sql = "EXISTS (SELECT 1 FROM put_last p WHERE p.id = f.id)"
+
+    def __init__(self, conn: sqlite3.Connection, ids):
+        self.ids = {int(i) for i in ids}
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS put_last (id INTEGER PRIMARY KEY)")
+        conn.execute("DELETE FROM put_last")
+        conn.executemany("INSERT INTO put_last VALUES (?)", [(i,) for i in self.ids])
+        conn.commit()
+
+    def mark(self, rows: list[dict]) -> list[dict]:
+        """The rows with the marked ones moved to the end, each part keeping its order."""
+        for r in rows:
+            if r["id"] in self.ids:
+                r["avoid"] = True
+        return [r for r in rows if not r.get("avoid")] + [r for r in rows if r.get("avoid")]
+
+    def split(self, hits: list) -> list:
+        """The same for (file_id, ...) tuples."""
+        return [h for h in hits if h[0] not in self.ids] + [h for h in hits if h[0] in self.ids]
+
+
+# Words that say nothing about which sound is meant.
+_FILLER = {"a", "an", "the", "of", "and", "or", "in", "on", "with", "to", "like", "sound", "sounds", "sounding",
+           "noise", "noises", "something", "some", "any", "very", "too", "no", "not", "it", "is", "that"}
+
+
+def named(conn: sqlite3.Connection, phrase: str) -> list[int]:
+    """Ids of the sounds whose name, description, keywords or category say `phrase` ("whoosh" also finds
+    "whooshes"). Only for a phrase of one or two telling words: a longer one describes a sound, and is not
+    something to look for in a name."""
+    words = [w for w in re.findall(r"\w+", phrase.lower(), re.UNICODE) if w not in _FILLER]
+    if not 1 <= len(words) <= 2:
+        return []
+    expr = "{name fx_name description keywords category} : (" + " AND ".join(f'"{w}"' for w in words) + ")"
+    try:
+        return [r[0] for r in conn.execute("SELECT rowid FROM files_fts WHERE files_fts MATCH ?", (expr,))]
+    except sqlite3.OperationalError:
+        return []
+
+
 def search(conn: sqlite3.Connection, q: str, filters: Filters | None = None, limit: int = 100,
-           offset: int = 0) -> dict:
+           offset: int = 0, last: Last | None = None) -> dict:
     filters = filters or Filters()
     where, args = filters.sql()
     match = build_match(q or "")
+    after = f"{Last.sql}, " if last and last.ids else ""   # the sounds to avoid come after the others, whatever the order
+
+    def marked(rows) -> list[dict]:
+        return last.mark([dict(r) for r in rows]) if last else [dict(r) for r in rows]
+
     if not match:
         total = conn.execute(f"SELECT count(*) FROM files f {_JOINS} WHERE {where}", args).fetchone()[0]
         order = "fav DESC, f.name COLLATE NOCASE" if filters.collection_id is None else "f.name COLLATE NOCASE"
         order = f"{filters.order}, {order}" if filters.order else order
-        rows = conn.execute(f"{_SELECT} FROM files f {_JOINS} WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
+        rows = conn.execute(f"{_SELECT} FROM files f {_JOINS} WHERE {where} ORDER BY {after}{order} LIMIT ? OFFSET ?",
                             args + [limit, offset]).fetchall()
-        return {"total": total, "mode": "browse", "results": [dict(r) for r in rows]}
+        return {"total": total, "mode": "browse", "results": marked(rows)}
 
     def run(expr: str):
         base = f"FROM files_fts JOIN files f ON f.id = files_fts.rowid {_JOINS} WHERE files_fts MATCH ? AND {where}"
@@ -144,7 +195,7 @@ def search(conn: sqlite3.Connection, q: str, filters: Filters | None = None, lim
         # bm25 is negative (lower is better); favorites and previously used sounds get a small boost.
         rows = conn.execute(
             f"""{_SELECT}, bm25(files_fts, {_WEIGHTS}) AS score {base}
-                ORDER BY {filters.order + ',' if filters.order else ''} score * (1.0 + 0.2 * fav + 0.1 * used)
+                ORDER BY {after}{filters.order + ',' if filters.order else ''} score * (1.0 + 0.2 * fav + 0.1 * used)
                 LIMIT ? OFFSET ?""",
             [expr] + args + [limit, offset]).fetchall()
         return total, rows
@@ -157,7 +208,7 @@ def search(conn: sqlite3.Connection, q: str, filters: Filters | None = None, lim
             mode = "any"
     except sqlite3.OperationalError:
         return {"total": 0, "mode": "error", "results": []}
-    return {"total": total, "mode": mode, "results": [dict(r) for r in rows]}
+    return {"total": total, "mode": mode, "results": marked(rows)}
 
 
 def allowed_ids(conn: sqlite3.Connection, filters: Filters):
@@ -201,15 +252,17 @@ def relevant(hits: list, floor: float, margin: float) -> list:
     return [h for h in hits if h[1] >= cut]
 
 
-def hybrid(conn: sqlite3.Connection, q: str, filters: Filters, limit: int, offset: int, index, qvec) -> dict:
+def hybrid(conn: sqlite3.Connection, q: str, filters: Filters, limit: int, offset: int, index, qvec,
+           last: Last | None = None) -> dict:
     """Keyword and CLAP results merged by reciprocal-rank fusion: a sound scores 1/(60+rank)
     in each list it appears in, so exact names and good-sounding matches both rise."""
-    kw = search(conn, q, filters, POOL, 0)
+    kw = search(conn, q, filters, POOL, 0, last)   # with sounds to avoid at the end, others take their places in the pool
     vec = relevant(index.search(qvec, allowed_ids(conn, filters), POOL), HYBRID_FLOOR, HYBRID_MARGIN)
+    vec = last.split(vec) if last else vec
     if not vec or filters.sort in SORTS:
         # Sorted by a property: every sound that has the words, in that order (sound-alikes without the words
         # would have no place in such a list).
-        return search(conn, q, filters, limit, offset)
+        return search(conn, q, filters, limit, offset, last)
     score: dict[int, float] = {}
     for rank, r in enumerate(kw["results"] if kw["mode"] == "all" else []):
         score[r["id"]] = score.get(r["id"], 0.0) + 1.0 / (RRF_K + rank + 1)
@@ -221,12 +274,14 @@ def hybrid(conn: sqlite3.Connection, q: str, filters: Filters, limit: int, offse
     ranked = sorted(rows.values(), key=lambda r: -score[r["id"]] * (1.0 + 0.05 * r["fav"] + 0.03 * r["used"]))
     for r in ranked:
         r["match_start"] = seg.get(r["id"])
+    if last:
+        ranked = last.mark(ranked)
     return {"total": len(ranked), "mode": "hybrid", "keyword_total": kw["total"] if kw["mode"] == "all" else 0,
             "results": ranked[offset:offset + limit]}
 
 
 def by_vector(conn: sqlite3.Connection, qvec, filters: Filters, limit: int, index, exclude: int | None = None,
-              audio_query: bool = False) -> dict:
+              audio_query: bool = False, last: Last | None = None) -> dict:
     hits = index.search(qvec, allowed_ids(conn, filters), limit, exclude)
     hits = relevant(hits, *((AUDIO_FLOOR, AUDIO_MARGIN) if audio_query else (TEXT_FLOOR, TEXT_MARGIN)))
     rows = rows_by_id(conn, [h[0] for h in hits])
@@ -237,6 +292,8 @@ def by_vector(conn: sqlite3.Connection, qvec, filters: Filters, limit: int, inde
             out.append(rows[fid])
     if filters.sort in SORTS:
         out = sort_rows(out, filters.sort)
+    if last:
+        out = last.mark(out)
     return {"total": len(out), "mode": "similar", "results": out}
 
 
