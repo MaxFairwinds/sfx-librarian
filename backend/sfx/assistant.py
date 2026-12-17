@@ -93,6 +93,19 @@ whoosh that ends in a thump is not a clean thud. A first \
 instant far brighter than the rest: a sharp tick on the front of the sound. Energy mostly below 120 Hz: deep, a \
 boom. Hardly any below 500 Hz: thin. A tail that keeps fading long after the hit: a ring, a room or reverb; none: \
 dry. A level line that never comes down between sounds: background noise. A horizontal line: a tone.
+- Depth, brightness and hardness are scores out of 100 from models fitted to listeners' ratings of sounds. They \
+put a number on "not too deep, not too thin": that is a band of depth. Where the middle half of sounds named so \
+sits in a library like this one: click, tick or snap, depth 22-36 and brightness 72-83; thud or thump, depth 42-63 \
+and brightness 55-75; boom or explosion, depth 61-73; knock, brightness 52-62 and hardness 60-66; slap, hardness \
+75-84. The kinds overlap, so do not name a sound from its scores: use them to rank candidates against each other \
+and against a sound the user liked or turned down ("deeper than the one you liked: 64 against 55"). Hardness tells \
+sounds apart least of the three.
+- Tail says how a single hit ends: dry, short, or rings on, with the time its decay would take to fall 60 dB. \
+"Rings on" is a room, added reverb, or the thing itself ringing (a car door, a bell, a deep thump): the figure \
+cannot tell which. Measured on hits named reverberant: half read "rings on", none "dry". On hits named dry or \
+close-up: a fifth read "dry", over a quarter "rings on". So "dry" can be relied on; "rings on" is something to \
+tell the user so they listen for it, not a reason to drop a sound; "cannot be told" means the next sound or the \
+background came too soon. When the user wants a dry sound, put the dry ones first and say which ring on.
 - These tell kinds of sound apart. They do not tell you whether a sound is convincing or right for the scene; \
 that stays with the user's ears. Say what you checked and what it showed, in plain words.
 
@@ -102,6 +115,16 @@ before you search. One message, two to four short questions, only the ones that 
 continuous run; heavy or light, dull or sharp; close and dry, or with a room around it; what it must not sound like. \
 Do not fill those gaps with your own guesses. Do not ask when they want everything of a kind, or when they have \
 already described the sound.
+- The user marks sounds as they listen: a star (F) on one that fits, "not this" (X) on one that does not. A note \
+at the top of their message tells you what they marked since your last reply, and my_activity lists all of it \
+with the search or list each mark was made in. Use the marks that belong to the sound you are looking for now: \
+pass the ones that fit as `more_like` and the ones turned down as `less_like` in search_sounds, and the results \
+lean towards the first and away from the second, and otherwise stay as they were (measured: with three of each, \
+the unwanted kind among the first twenty results fell from one in five to one in fourteen; with rejections alone, \
+to one in ten). A sound turned down \
+for one job may be right for another, so leave out marks made for something else. Before the next round, put the \
+liked and the rejected side by side with sounds_inside and say in a sentence what separates them (deeper, \
+brighter, a lead-in, a ring), then search for that. Do not show a sound again that was marked not this.
 - Search for the sound, not for the object. The thing they name is often not in the library, or its recordings are \
 wrong for the scene: a rope swung through the air is a whoosh, a rope landing on dirt is a soft, dull thud. Work out \
 what the event would physically sound like, put that in `meaning`, and also search for other things that make the \
@@ -150,7 +173,7 @@ applied or undone in the "Suggested details" dialog.
 - Dragging hands the DAW the original file; formats a DAW may not take (FLAC, MP3, OGG) are converted to a WAV copy \
 first. A selected region of the waveform drags as a 48 kHz, 24-bit WAV of just that part.
 - Favorites, collections and "used in" marks organise picks. Keys: / search, arrows move and preview, space play, \
-F favorite, S more like this, E edit details, A assistant, L loop, M mono.
+F favorite, X not this, S more like this, E edit details, A assistant, L loop, M mono.
 - You are Claude ({model}), running through the Claude Agent SDK on the user's own Claude subscription, so your \
 answers count against that plan's limits. What goes to Anthropic: this chat, which includes what your tools \
 return (names, descriptions and measurements of sounds); when spotting a video, still frames of it; and when you \
@@ -239,7 +262,15 @@ def _run_search(a: dict, mode: str, limit: int, offset: int = 0) -> dict:
                       sample_rate=None, collection_id=collection, include_duplicates=False, limit=limit,
                       offset=offset, meaning=meaning or None, sort=a.get("sort_by") or None,
                       pitched=a.get("pitched"), min_pitch=a.get("min_pitch_hz"), max_pitch=a.get("max_pitch_hz"),
-                      avoid=_not_like(a))
+                      avoid=_not_like(a), like=_ids(a, "more_like"), unlike=_ids(a, "less_like"))
+
+
+def _ids(a: dict, key: str) -> list[int]:
+    """Sound ids from a tool argument, however they were written (12, "12", "#12")."""
+    given = a.get(key) or []
+    said = [str(int(x)) if isinstance(x, float) else str(x).strip().lstrip("#")
+            for x in ([given] if isinstance(given, (int, float, str)) else given)]
+    return [int(x) for x in said if x.isdigit()][:30]
 
 
 def _not_like(a: dict) -> list[str]:
@@ -279,9 +310,14 @@ def _search(a: dict) -> str:
         return "No sounds match."
     head = {"any": "No sound matches every word; these match some of them.",
             "all": "Matched by keywords only.", "error": "The query could not be read."}.get(res["mode"], "")
-    used = _dragged()
+    used, no = _dragged(), turned_down()
     lines = [_line(r) + (" | the user has dragged this into their DAW before" if r["id"] in used else "")
+             + (" | the user marked this NOT THIS" + (f" (in: {'; '.join(w for w in no[r['id']] if w)})" if any(no[r["id"]]) else "")
+                if r["id"] in no else "")
              for r in _kinds(res["results"])]
+    if res.get("by_example"):
+        head = " ".join(filter(None, [head, "In an order that leans towards sounds like the liked examples and away from "
+                                            "sounds like the rejected ones; the rejected ones themselves come last."]))
     more = (f"{res['total']} found, showing {len(lines)}. The user sees none of these until you call show_sounds "
             "or show_all_matches." if res["total"] > len(lines) else f"{res['total']} found:")
     moved = sum(1 for r in res["results"] if r.get("avoid"))
@@ -455,25 +491,45 @@ def _my_activity(a: dict) -> str:
                          "WHERE created >= ? GROUP BY file_id, kind", (time.time() - days * 86400,)).fetchall()
         picked = {i for (picks,) in c.execute("SELECT picks FROM messages WHERE picks != '[]'")
                   for p in json.loads(picks) for i in p["ids"]}
+        no = c.execute("SELECT file_id, COUNT(*) AS n, MAX(created) AS last, GROUP_CONCAT(NULLIF(wanted, ''), '; ') AS wanted "
+                       "FROM judged WHERE verdict = 'no' AND created >= ? GROUP BY file_id", (time.time() - days * 86400,)).fetchall()
+    from . import api
+    with api.conn() as c:
+        fav = c.execute("SELECT file_id, CAST(strftime('%s', added_at) AS REAL) AS last FROM collection_items "
+                        "WHERE collection_id = ? AND added_at >= datetime(?, 'unixepoch')",
+                        (search.FAVORITES_ID, time.time() - days * 86400)).fetchall()
     by_file: dict[int, dict] = {}
+    why: dict[int, str] = {}
     for r in seen:
         if kind in (None, r["kind"]):
             by_file.setdefault(r["file_id"], {})[r["kind"]] = (r["n"], r["last"])
+    for r in fav if kind in (None, "favorited") else []:
+        by_file.setdefault(r["file_id"], {})["favorited"] = (1, r["last"])
+    for r in no if kind in (None, "turned_down") else []:
+        by_file.setdefault(r["file_id"], {})["turned_down"] = (r["n"], r["last"])
+        why[r["file_id"]] = r["wanted"] or ""
     if a.get("picks_only"):
         by_file = {i: v for i, v in by_file.items() if i in picked}
     if not by_file:
         return f"Nothing recorded in the last {days:g} days" + (" for that." if kind or a.get("picks_only") else ".")
-    # Dragged sounds first (that is the stronger sign), most recent first within each.
-    order = sorted(by_file, key=lambda i: ("dragged" in by_file[i], max(v[1] for v in by_file[i].values())), reverse=True)
+    # What the user did on purpose first (dragged, starred, turned down: the stronger signs), most recent first within each.
+    order = sorted(by_file, key=lambda i: (len(by_file[i].keys() - {"played"}) > 0, max(v[1] for v in by_file[i].values())), reverse=True)
     order = order[:max(1, min(int(a.get("limit") or 20), 60))]
     rows = {r["id"]: r for r in _rows(order)}
     day = lambda t: f"{time.strftime('%b', time.localtime(t))} {time.localtime(t).tm_mday}"   # no %-d on Windows
     words = {"dragged": "dragged into their DAW", "played": "listened to"}
+
+    def said(i: int, k: str, n: int, last: float) -> str:
+        if k == "favorited":
+            return f"starred as a favorite {day(last)}"
+        if k == "turned_down":
+            return f"marked NOT THIS {day(last)}" + (f" (in: {why[i]})" if why.get(i) else "")
+        return f"{words[k]} {n} time{'s' if n != 1 else ''}, last {day(last)}"
+
     lines = []
     for i in order:
         if i in rows:
-            did = "; ".join(f"{words[k]} {n} time{'s' if n != 1 else ''}, last {day(last)}"
-                            for k, (n, last) in sorted(by_file[i].items()))
+            did = "; ".join(said(i, k, n, last) for k, (n, last) in sorted(by_file[i].items()))
             lines.append(f"{_line(rows[i])} || {did}{'; one of your picks' if i in picked else ''}")
     return "\n".join(lines) or "Those sounds are no longer in the index."
 
@@ -728,6 +784,10 @@ _SEARCH_ARGS = {
     "not_like": {"type": "array", "items": _STR, "description": "What the sound must not be, each a word or a short "
                  "description (\"whoosh\", \"a creaking hinge\"). Sounds named so, and sounds that sound like it, "
                  "move to the end of the results and are marked."},
+    "more_like": {**_IDS, "description": "Ids of sounds the user found right for this (starred, dragged, or said so). "
+                  "The results are put in an order that leans towards sounds that sound like them."},
+    "less_like": {**_IDS, "description": "Ids of sounds the user turned down for this. The order leans away from sounds "
+                  "that sound like them, and they themselves come last."},
 }
 _SOUND = {"sound_id": {"type": "integer", "description": "A sound in the library."},
           "path": {**_STR, "description": "Instead of sound_id: full path of an audio file outside the library."},
@@ -834,8 +894,9 @@ def _tools(emit):
               "required": ["searches", "title"]})(show_all),
         tool("sounds_inside", "Look inside one recording. It finds the separate sounds in it (the takes in a file "
              "of many hits; or, for a recording that runs on, its 10-second stretches) and for each gives the time, "
-             "what the matching model hears it as, and measurements: attack, how fast it dies away, where its energy "
-             "sits, how bright its first instant is. With `meaning`, each is also rated against that description. "
+             "what the matching model hears it as, and measurements: attack, lead-in, how fast it dies away, where "
+             "its energy sits, how deep, bright and hard it is out of 100, and whether it ends dry or rings on. "
+             "With `meaning`, each is also rated against that description. "
              "Use it to find which hit in a file is the one wanted, and to check that a candidate sounds the way "
              "its name suggests. Takes from a few seconds to half a minute.",
              {"type": "object", "properties": {**_SOUND,
@@ -858,9 +919,10 @@ def _tools(emit):
         tool("library_overview", "List the libraries, categories and collections, with how many sounds each has, and "
              "how much of the library sound matching covers.",
              {"type": "object", "properties": {}})(wrap(_overview)),
-        tool("my_activity", "Sounds the user dragged into their DAW or listened to recently, most telling first, with "
-             "how often and whether each was one of your picks.", {"type": "object", "properties": {
-                 "kind": {"type": "string", "enum": ["dragged", "played"], "description": "Leave out for both."},
+        tool("my_activity", "Sounds the user dragged into their DAW, starred as a favorite, marked as \"not this\" "
+             "(with the search or list they were in), or listened to recently, most telling first, with how often "
+             "and whether each was one of your picks.", {"type": "object", "properties": {
+                 "kind": {"type": "string", "enum": ["dragged", "played", "favorited", "turned_down"], "description": "Leave out for all."},
                  "days": {**_NUM, "description": "How far back to look (default 30)."},
                  "picks_only": {"type": "boolean", "description": "Only sounds you put in the list in some chat."},
                  "limit": {"type": "integer"}}})(wrap(_my_activity)),
@@ -906,12 +968,14 @@ def _activity(name: str, a: dict) -> str:
     what = name.rsplit("__", 1)[-1]
     if what == "search_sounds":
         return "Searching: " + " · ".join([str(a[k]) for k in ("query", "meaning") if a.get(k)]
-                                           + (["not like " + ", ".join(_not_like(a))] if _not_like(a) else []))
+                                           + (["not like " + ", ".join(_not_like(a))] if _not_like(a) else [])
+                                           + ([f"more like {len(_ids(a, 'more_like'))} you liked"] if _ids(a, "more_like") else [])
+                                           + ([f"less like {len(_ids(a, 'less_like'))} you turned down"] if _ids(a, "less_like") else []))
     if what in ("sounds_inside", "look_at_sound"):
         which = f"#{a['sound_id']}" if a.get("sound_id") is not None else os.path.basename(str(a.get("path") or "a file"))
         return ("Listening inside " if what == "sounds_inside" else "Looking at a picture of ") + which
     return {"similar_sounds": f"Finding sounds like #{a.get('sound_id')}", "sound_details": "Reading details",
-            "library_overview": "Looking over the libraries", "my_activity": "Checking what you used",
+            "library_overview": "Looking over the libraries", "my_activity": "Checking what you used and marked",
             "choose_file": "Waiting for you to choose a file",
             "sounds_like_file": "Listening to the file and finding sounds like it", "spot_video": "Spotting the video", "open_in_soundcraft": "Opening the session in SoundCraft", "show_sounds": "Putting picks in the list", "show_all_matches": "Putting every match in the list",
             "add_to_collection": f"Adding to {a.get('collection')}"}.get(what, what)
@@ -934,8 +998,59 @@ def _chats() -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS activity (id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, kind TEXT NOT NULL,
                                              created REAL NOT NULL);
         CREATE INDEX IF NOT EXISTS activity_file ON activity (file_id, kind);
+        CREATE TABLE IF NOT EXISTS judged (id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, verdict TEXT NOT NULL,
+            wanted TEXT NOT NULL DEFAULT '' COLLATE NOCASE, chat_id INTEGER, created REAL NOT NULL,
+            UNIQUE (file_id, wanted));
     """)
     return c
+
+
+def turned_down() -> dict[int, list[str]]:
+    """Every sound the user marked "not this", with what each was not right for (the words of the search or the
+    title of the list it was in; "" when there was neither)."""
+    out: dict[int, list[str]] = {}
+    try:
+        with closing(_chats()) as c:
+            for r in c.execute("SELECT file_id, wanted FROM judged WHERE verdict = 'no' ORDER BY created"):
+                out.setdefault(r["file_id"], []).append(r["wanted"])
+    except sqlite3.Error:
+        pass   # a search must not fail for want of these
+    return out
+
+
+def turned_down_for(*wanted: str) -> list[int]:
+    """The sounds turned down for exactly this: a search with these words, or a list with this title."""
+    said = [" ".join(w.split()) for w in wanted if w and w.strip()]
+    if not said:
+        return []
+    try:
+        with closing(_chats()) as c:
+            return [r[0] for r in c.execute(f"SELECT DISTINCT file_id FROM judged WHERE verdict = 'no' AND wanted IN "
+                                            f"({','.join('?' * len(said))}) ORDER BY created", said)]
+    except sqlite3.Error:
+        return []
+
+
+def _marked_since(chat_id: int) -> str:
+    """What the user starred and turned down since the assistant's last reply in this chat, as a note for it."""
+    with closing(_chats()) as c:
+        since = c.execute("SELECT MAX(created) FROM messages WHERE chat_id = ? AND role = 'claude'", (chat_id,)).fetchone()[0]
+        if since is None:
+            return ""
+        no = [(r["file_id"], r["wanted"]) for r in c.execute(
+            "SELECT file_id, wanted FROM judged WHERE verdict = 'no' AND created > ? ORDER BY created", (since,))]
+    from . import api
+    with api.conn() as c:
+        yes = [r[0] for r in c.execute("SELECT file_id FROM collection_items WHERE collection_id = ? AND added_at > "
+                                       "datetime(?, 'unixepoch') ORDER BY added_at", (search.FAVORITES_ID, since))]
+    rows = {r["id"]: r for r in _rows([*yes, *(i for i, _ in no)][:60])}
+    name = lambda i: f"#{i} {rows[i]['name']}"
+    notes = []
+    if yes := [i for i in yes if i in rows][:20]:
+        notes.append("starred as a favorite: " + "; ".join(map(name, yes)))
+    if no := [(i, w) for i, w in no if i in rows][:20]:
+        notes.append("marked as not this: " + "; ".join(name(i) + (f" (in: {w})" if w else "") for i, w in no))
+    return f"[Since your last reply the user {'. And '.join(notes)}]" if notes else ""
 
 
 def _new_chat(first_message: str) -> int:
@@ -1210,6 +1325,12 @@ async def chat(body: ChatMessage):
         chat_id = _new_chat(body.message.strip())
     elif not any(c["id"] == chat_id for c in chats()):
         raise HTTPException(404, "That chat no longer exists.")
+    else:
+        try:
+            if marked := await asyncio.to_thread(_marked_since, chat_id):
+                text = f"{marked}\n\n{text}"
+        except sqlite3.Error:
+            pass   # a note only
     if _current is None or not _current.alive or _current.chat_id != chat_id:
         if _current is not None:
             _current.close()
@@ -1278,6 +1399,39 @@ def chat_rename(chat_id: int, body: Rename):
         if not c.execute("UPDATE chats SET title = ? WHERE id = ?", (title, chat_id)).rowcount:
             raise HTTPException(404, "That chat no longer exists.")
     return {"ok": True, "title": title}
+
+
+class Judged(BaseModel):
+    file_id: int
+    no: bool                    # True: mark as "not this"; False: take every such mark off this sound
+    wanted: str = ""            # what it is not right for: the words of the search, or the title of the list
+    chat_id: int | None = None
+
+
+@router.post("/judged")
+def judge(body: Judged):
+    """Mark a sound as not the one wanted, or take the mark off. The assistant reads these (my_activity, and a note
+    with the user's next message), and a search with the same words puts the sound last and leans away from
+    sounds like it."""
+    wanted = " ".join(body.wanted.split())[:200]
+    with closing(_chats()) as c, c:
+        if body.no:
+            c.execute("INSERT INTO judged (file_id, verdict, wanted, chat_id, created) VALUES (?, 'no', ?, ?, ?) "
+                      "ON CONFLICT (file_id, wanted) DO UPDATE SET created = excluded.created, chat_id = excluded.chat_id",
+                      (body.file_id, wanted, body.chat_id, time.time()))
+        else:
+            c.execute("DELETE FROM judged WHERE file_id = ?", (body.file_id,))
+    return {"ok": True}
+
+
+@router.get("/judged")
+def judged():
+    """The sounds marked "not this", newest first: [{"file_id", "name", "wanted", "created"}]."""
+    with closing(_chats()) as c:
+        marks = c.execute("SELECT file_id, wanted, created FROM judged WHERE verdict = 'no' ORDER BY created DESC").fetchall()
+    rows = {r["id"]: r for r in _rows(list({m["file_id"] for m in marks}))}
+    return {"judged": [{"file_id": m["file_id"], "name": rows[m["file_id"]]["name"], "wanted": m["wanted"],
+                        "created": m["created"]} for m in marks if m["file_id"] in rows]}
 
 
 class Activity(BaseModel):

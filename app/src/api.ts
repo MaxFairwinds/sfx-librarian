@@ -11,6 +11,8 @@ export interface Row {
   description: string | null; keywords: string | null; creator: string | null;
   source_id: number | null; library: string | null;
   fav: number; used: number; error: string | null;
+  /** 1 when the user marked this sound "not this" in some search or list. */
+  no?: number;
   match_start?: number | null; similarity?: number; user_edited?: number | null; used_in?: string | null;
   /** The fields filled in from a suggestion, not by the library's maker, e.g. "category,keywords". */
   suggested?: string | null;
@@ -86,6 +88,8 @@ export const api = {
     req<{ changed: number }>(`/suggestions/${what}`, json("POST", body)),
   /** Tell the backend what was done with sounds, for the assistant; failures do not matter. */
   activity: (ids: number[], kind: "played" | "dragged") => void req("/activity", json("POST", { ids, kind })).catch(() => null),
+  /** Mark a sound as not the one wanted (in the search or list named by `wanted`), or take the mark off. */
+  judge: (file_id: number, no: boolean, wanted: string) => req("/judged", json("POST", { file_id, no, wanted })),
   files: (ids: number[]) => req<SearchResult>(`/files?ids=${ids.join(",")}`),
   similar: (id: number) => req<SearchResult>(`/similar?file_id=${id}&limit=200`),
   setInCollection: (collection: number, file: number, on: boolean) =>

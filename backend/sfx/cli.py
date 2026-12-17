@@ -156,6 +156,45 @@ def cmd_hear(a):
         sys.exit(str(getattr(e, "detail", e)))
 
 
+def cmd_judged(a):
+    """The sounds marked "not this", by the search or list each was marked in, and with --score a yardstick: for
+    each of those searches, how well the matching model's rating of the search's words puts the favorites that
+    belong to it above the sounds turned down for it."""
+    from . import api, assistant
+    marks = assistant.judged()["judged"]
+    with api.conn() as c:
+        fav = [r[0] for r in c.execute("SELECT file_id FROM collection_items WHERE collection_id = ?", (db.FAVORITES_ID,))]
+    by: dict[str, list[dict]] = {}
+    for m in marks:
+        by.setdefault(m["wanted"], []).append(m)
+    print(f"{len(marks)} marked not this, {len(fav)} favorites")
+    for wanted, group in by.items():
+        print(f"\n{wanted or '(no search or list)'}")
+        for m in group:
+            print(f"  not this  #{m['file_id']}  {m['name']}")
+    if not a.score or not by:
+        return
+    with api.conn() as c:
+        while not api._semantic(c) and (api.qmodel.loading or api.vindex.loading):   # the model and the vectors take a while to load
+            time.sleep(0.5)
+        if not api._semantic(c):
+            sys.exit("Sound matching is not built, so there is nothing to score with.")
+    at = {int(i): k for k, i in enumerate(api.vindex.ids)}
+    print("\nYardstick: how often the matching model rates a favorite above a sound turned down, per search "
+          "(1.00 always, 0.50 no better than chance). Favorites count for a search when they match its words at all.")
+    for wanted, group in by.items():
+        if not wanted:
+            continue
+        scores = api.vindex.best(api.qmodel.text(wanted))[0]
+        bad = [float(scores[at[m["file_id"]]]) for m in group if m["file_id"] in at]
+        good = [float(scores[at[i]]) for i in fav if i in at and scores[at[i]] >= searchmod.TEXT_FLOOR]
+        if not bad or not good:
+            print(f"  {wanted}: {len(good)} favorites, {len(bad)} turned down: too few to score")
+            continue
+        won = sum((g > b) + 0.5 * (g == b) for g in good for b in bad) / (len(good) * len(bad))
+        print(f"  {wanted}: {won:.2f} ({len(good)} favorites, {len(bad)} turned down)")
+
+
 def cmd_stats(a):
     with db.connect() as conn:
         n, dur, size = conn.execute(
@@ -323,6 +362,9 @@ def main():
     s.add_argument("--limit", type=int, default=24, help="how many parts at most, the loudest (default 24)")
     s.add_argument("--picture", metavar="PNG", help="also write a picture of it to this file")
     s.set_defaults(fn=cmd_hear)
+    s = sub.add_parser("judged", help="the sounds marked \"not this\" in the app, by the search or list each was marked in")
+    s.add_argument("--score", action="store_true", help="also say how well the matching model tells them from the favorites")
+    s.set_defaults(fn=cmd_judged)
     s = sub.add_parser("stats", help="index totals per library"); s.set_defaults(fn=cmd_stats)
     s = sub.add_parser("analyze", help="measure level, pitch, brightness and attack of every sound; resumable")
     s.add_argument("--limit", type=int, help="measure at most this many files in this run")

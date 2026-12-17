@@ -148,7 +148,7 @@ const descSuggested = (r: Row) => !!r.suggested?.includes(r.description ? "descr
 
 function rowHtml(r: Row, i: number): string {
   const cat = [r.category, r.subcategory].filter(Boolean).join(" · ");
-  return `<div class="row${i === sel ? " sel" : ""}${picked.has(i) ? " picked" : ""}" data-i="${i}" draggable="true">
+  return `<div class="row${i === sel ? " sel" : ""}${picked.has(i) ? " picked" : ""}${r.no ? " no" : ""}" data-i="${i}" draggable="true">
     <span class="star${r.fav ? " on" : ""}" data-star title="Favorite (F)">★</span>
     <span class="name" title="${esc(r.path)}">${esc(r.name)}</span>
     <span class="desc${descSuggested(r) ? " sug" : ""}" title="${descSuggested(r) ? "Suggested, not from the library's maker: " : ""}${esc(r.description)}">${esc(r.description || r.keywords || "")}</span>
@@ -386,6 +386,20 @@ async function toggleFav(i: number) {
   try { await api.setInCollection(FAVORITES, r.id, !!r.fav); void refreshFacets(); } catch (e) { toast((e as Error).message); }
 }
 
+/** Mark a sound as not the one wanted here, or take the mark off. The assistant reads these marks, and the same
+ *  search, run again, puts the sound last and leans away from sounds like it. */
+let toldAboutNo = false;
+async function toggleNo(i: number) {
+  const r = results[i];
+  if (!r) return;
+  r.no = r.no ? 0 : 1;
+  rowEl(i)?.classList.toggle("no", !!r.no);
+  try {
+    await api.judge(r.id, !!r.no, similar ? similar.label : els.q.value.trim());
+    if (r.no && !toldAboutNo) { toldAboutNo = true; toast("Marked as not this. The assistant sees it, and this search will lean away from sounds like it."); }
+  } catch (e) { toast((e as Error).message); }
+}
+
 function setSimilar(next: typeof similar) {
   similar = next;
   els.similarChip.hidden = !next;
@@ -442,6 +456,7 @@ function openRowMenu(x: number, y: number, i: number) {
   const all = (fn: (row: Row) => Promise<unknown>) => Promise.all(rows.map(fn));
   showMenu(x, y, [
     [r.fav ? "Remove from Favorites" : "Add to Favorites", () => void toggleFav(i)],
+    [r.no ? "Take off “Not this”" : "Not this", () => void toggleNo(i)],
     ...projects.map((c: Collection): MenuItem => [`Add to “${c.name}”${many}`, () => {
       all((row) => api.setInCollection(c.id, row.id, true)).then(() => { void refreshFacets(); toast(`Added to ${c.name}`); }, fail);
     }]),
@@ -844,6 +859,7 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === " ") { e.preventDefault(); togglePlay(); }
   else if (e.key === "Enter") { if (sel >= 0) { e.preventDefault(); void playFrom(0); } }
   else if (k === "f") void toggleFav(sel);
+  else if (k === "x") void toggleNo(sel);
   else if (k === "e") { if (sel >= 0) { e.preventDefault(); openEdit(); } }
   else if (k === "a") { e.preventDefault(); chat.open(); }
   else if (k === "s") { if (results[sel]) moreLikeThis(results[sel]); }

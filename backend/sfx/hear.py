@@ -7,7 +7,8 @@ recording:
 - `find_parts` splits it into its separate sounds (the takes in a file of many), or into equal stretches when
   it is one continuous recording;
 - `figures` measures one part: level, attack, how fast it dies away, where its energy sits, how bright its
-  first instant is next to the rest;
+  first instant is next to the rest; `timbres` puts numbers to how deep, bright and hard it is, and `tail` to
+  whether it stops dry or rings on in a room;
 - `picture` draws the waveform, the level in dB and a spectrogram as a PNG, with the parts numbered, for a
   model that reads images but cannot take audio.
 
@@ -23,12 +24,15 @@ import zlib
 import numpy as np
 import soundfile as sf
 
+from . import timbre
+
 STEP = 0.005            # seconds per step of the level curve the parts are found on
 GAP = 0.15              # sounds closer together than this are one part (a bounce, a flam)
 MAX_SECONDS = 1800.0    # a longer recording is looked at up to here
 MAX_PARTS = 48          # as many parts as are measured and rated in one go
 WINDOW = 10.0           # length of a part of a continuous recording: what the matching model hears at once
 BANDS = (120.0, 500.0, 2000.0, 6000.0)   # edges of the five bands the energy is split over, in Hz
+AFTER = 4.0             # seconds past the end of a sound that its tail is followed, when nothing else starts first
 
 
 # ---------------------------------------------------------------- reading
@@ -74,8 +78,10 @@ def find_parts(path: str, start: float | None = None, end: float | None = None, 
     A recording whose sounds stand out from what lies between them gives one part per sound ("kind":
     "separate"); one that carries on without such peaks gives equal stretches of WINDOW seconds ("stretches"),
     or a single part when it is short ("whole"). {"kind", "start", "end", "found", "parts": [{"n", "start",
-    "end", "peak"}]}: times in seconds from the start of the file, `peak` in dB, `n` the sound's number counting
-    from the start of the stretch, `found` the number of sounds before `limit` kept the loudest.
+    "end", "peak", "until"}]}: times in seconds from the start of the file, `peak` in dB, `n` the sound's number
+    counting from the start of the stretch, `found` the number of sounds before `limit` kept the loudest. `until`
+    is where the next sound starts (the end of the stretch after the last one): up to there the recording holds
+    nothing but this sound's tail and the background. Stretches of a continuous recording have none.
     """
     power, sr, a, b = level_curve(path, start, end)
     t0, length = a / sr, (b - a) / sr
@@ -100,10 +106,12 @@ def find_parts(path: str, start: float | None = None, end: float | None = None, 
         if len(numbered) > limit:
             numbered = sorted(sorted(numbered, key=lambda x: -x[3])[:limit])
         for n, s, e, top in numbered:
-            out["parts"].append({"n": n, "start": t0 + s * step, "end": t0 + min(e * step, length), "peak": round(top, 1)})
+            nxt = spans[n][0] * step if n < len(spans) else length
+            out["parts"].append({"n": n, "start": t0 + s * step, "end": t0 + min(e * step, length), "peak": round(top, 1),
+                                 "until": t0 + min(nxt, length)})
     elif length <= WINDOW + 2:
         out["kind"], out["found"] = "whole", 1
-        out["parts"].append({"start": t0, "end": t0 + length, "peak": round(peak, 1)})
+        out["parts"].append({"start": t0, "end": t0 + length, "peak": round(peak, 1), "until": t0 + length})
     else:
         n = int(math.ceil(length / WINDOW))
         starts = [min(i * WINDOW, length - WINDOW) for i in range(n)]
@@ -176,6 +184,7 @@ def figures(x: np.ndarray, sr: int) -> dict | None:
     falls40: ms from the loudest moment until the level is 20 and 40 dB down (None when it never gets there inside
     the part). hits: how many separate peaks it has. bands: share of the energy below 120 Hz, 120-500, 500-2k, 2k-6k and above 6 kHz. centre: the
     balance point of the spectrum in Hz; onset: the same for the first instant alone; body: for what follows it.
+    `measure` adds depth, brightness and hardness (`timbres`) and, for a single hit, ring, followed and tail (`tail`).
     """
     x = np.asarray(x, dtype=np.float32)
     if x.ndim == 1:
@@ -245,17 +254,117 @@ def figures(x: np.ndarray, sr: int) -> dict | None:
             "body": centre(rest.sum(axis=0)) if len(rest) else None}
 
 
+DRY, RINGS = 0.3, 0.6      # a tail that would fall 60 dB in under DRY seconds is dry; in RINGS or more, it rings on
+DEEP = 40.0                # dB a decay must have been followed before a fast one is called dry
+
+
+def tail(x: np.ndarray, sr: int, floor: float = -120.0) -> dict:
+    """How a sound dies away after its loudest moment: `x` is frames x channels and runs on past the sound as far
+    as there is before the next one; `floor` is a level in dB the background is known not to be under.
+
+    The energy still to come is added up backwards from the end (as room acoustics does for an impulse
+    response), which gives a smooth decay curve even for a short thump. ring: seconds the later part of that
+    decay would take to fall 60 dB: a reverberation time when it is a room that is ringing, the object's own ring
+    otherwise (a car door, a bell); the two cannot be told apart from the curve. followed: dB of decay that could
+    be followed before the background or the next sound took over. tail: "dry", "short" or "rings" from `ring`,
+    None when too little could be followed to say (a decay that starts fast is only called dry when it could be
+    followed DEEP dB down: a room's tail shows late).
+
+    Checked on impacts named reverberant or echoing against ones named dry, close up or Foley (138 and 158
+    hits): "rings" for 54 in 100 of the first and 28 of the second (mostly car doors), "dry" for none of the
+    first and 20 of the second, nothing said for 29 and 12. A lead, not a verdict.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    if x.ndim == 1:
+        x = x[:, None]
+    ms = max(1, sr // 1000)
+    n = len(x) // ms
+    out = {"ring": None, "followed": 0.0, "tail": None}
+    if n < 20:
+        return out
+    e = (x[:n * ms] ** 2).reshape(n, ms, -1).mean(axis=(1, 2))
+    smooth = np.convolve(e, np.ones(5) / 5, mode="same")
+    top = int(smooth.argmax())
+    e = e[top:]
+    if len(e) < 20 or smooth[top] <= 0:
+        return out
+    slow = np.convolve(e, np.ones(30) / 30, mode="same")
+    # The background, from the recording itself: what the end of the stretch has sunk to, then (three rounds) the
+    # mean of everything after the point where the sound comes within 5 dB of that. Never under the given floor.
+    last = max(30, len(e) // 10)
+    noise = max(10 ** (floor / 10), float(e[-last:].mean()))
+    for _ in range(3):
+        near = np.flatnonzero(slow <= 3.2 * noise)
+        if not len(near) or len(e) - near[0] < 30:
+            break
+        noise = max(10 ** (floor / 10), float(e[near[0]:].mean()))
+    # Stop where the sound has sunk to within 3 dB of the background, or starts to rise again for good (the next
+    # sound's lead-in): what follows is not this sound's tail.
+    sunk = np.flatnonzero(slow <= 2 * noise)
+    end = int(sunk[0]) if len(sunk) else len(e)
+    low = int(slow[:end].argmin()) if end else 0
+    if low < end - 60 and slow[low:end].max() > 4 * slow[low]:
+        end = low + 1
+    if end < 20:
+        return out
+    left = np.cumsum(np.maximum(e[:end] - noise, 0.0)[::-1])[::-1]
+    if left[0] <= 0:
+        return out
+    curve = 10 * np.log10(np.maximum(left / left[0], 1e-12))
+    # The curve bends down towards its own end whatever the sound did, so the last 8 dB are not used.
+    followed = float(min(-curve[-1], 10 * np.log10(smooth[top] / max(float(slow[:end].min()), noise, 1e-15))))
+    out["followed"] = round(max(0.0, followed), 1)
+    deep = min(followed - 8.0, 35.0)
+    if deep < 10.0:
+        return out
+    upper = 15.0 if deep >= 25.0 else 5.0
+    span = np.flatnonzero((curve <= -upper) & (curve >= -deep))
+    if len(span) < 8:
+        return out
+    t = span / 1000.0
+    slope = np.polyfit(t, curve[span], 1)[0]
+    if slope >= -1.0:                       # under 1 dB a second is not a decay
+        return out
+    ring = float(-60.0 / slope)
+    out["ring"] = round(ring, 3)
+    out["tail"] = "rings" if ring >= RINGS else "short" if ring >= DRY else "dry" if followed >= DEEP else None
+    return out
+
+
+def timbres(x: np.ndarray, sr: int, single: bool = True) -> dict:
+    """How deep, bright and hard a sound is (frames x channels), on the 0 to 100 scales of the timbral models
+    (timbre.py): {"depth", "brightness", "hardness"}, each None when it cannot be said. Hardness is about how a
+    sound starts, so only a `single` hit gets one."""
+    x = np.asarray(x, dtype=np.float32)
+    mono = x.mean(axis=1) if x.ndim == 2 else x
+    if sr != timbre.RATE and len(mono):
+        import soxr
+        mono = soxr.resample(mono, sr, timbre.RATE, quality="HQ")
+    out = {"depth": timbre.depth(mono), "brightness": timbre.brightness(mono),
+           "hardness": timbre.hardness(mono) if single else None}
+    return {k: None if v is None or not math.isfinite(v) else round(v, 1) for k, v in out.items()}
+
+
 def measure(path: str, parts: list[dict]) -> list[dict]:
-    """The parts with their figures added (`find_parts` gives the parts). A silent part gets none."""
+    """The parts with their figures added (`find_parts` gives the parts): `figures`, `timbres`, and for a single
+    hit that `find_parts` gave an `until`, `tail`. A silent part gets none."""
     out = []
     with sf.SoundFile(path) as f:
         sr = f.samplerate
         for p in parts:
             a = max(0, min(f.frames, int(round(p["start"] * sr))))
             b = max(a, min(f.frames, int(round(p["end"] * sr))))
+            b = min(b, a + int(30 * sr))                                      # the first 30 s of a long part
+            on = max(b, min(f.frames, int(round(min(p.get("until", p["end"]), p["end"] + AFTER) * sr))))
             f.seek(a)
-            x = f.read(min(b - a, int(30 * sr)), dtype="float32", always_2d=True)   # the first 30 s of a long part
-            out.append({**p, **(figures(x, sr) or {})})
+            x = f.read(on - a, dtype="float32", always_2d=True)
+            got = figures(x[:b - a], sr)
+            if got:
+                single = got["hits"] == 1
+                got.update(timbres(x[:b - a], sr, single and b - a <= 5 * sr))     # hardness is about one short sound
+                if single and "until" in p:
+                    got.update(tail(x, sr))
+            out.append({**p, **(got or {})})
     return out
 
 
@@ -289,6 +398,14 @@ def in_words(p: dict) -> str:
     shares = sorted(zip(p["bands"], names), reverse=True)
     bits.append("energy: " + ", ".join(f"{s * 100:.0f}% {n}" for s, n in shares if s >= 0.05))
     bits.append(f"first instant centred at {_hz(p['onset'])}" + (f", the rest at {_hz(p['body'])}" if p["body"] else ""))
+    scales = [f"{k} {p[k]:.0f}" for k in ("depth", "brightness", "hardness") if p.get(k) is not None]
+    if scales:
+        bits.append(", ".join(scales) + " (of 100)")
+    if "followed" in p:
+        ring = p["ring"]
+        rate = "" if ring is None else f" (would fall 60 dB in {ring:.1f} s)" if ring >= 1 else f" (would fall 60 dB in {ring:.2f} s)"
+        bits.append("tail: " + ({"dry": "dry", "short": "short", "rings": "rings on"}[p["tail"]] + rate if p["tail"] else
+                                f"cannot be told (the background or the next sound takes over {p['followed']:.0f} dB down)"))
     return " | ".join(bits)
 
 
