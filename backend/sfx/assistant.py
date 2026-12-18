@@ -1231,9 +1231,10 @@ def _explain(message: str) -> str:
 
 def cli_path() -> str:
     """The Claude Code program that came with the SDK package (used to sign in and to check the sign-in)."""
-    import claude_agent_sdk
-    from pathlib import Path
-    found = sorted(Path(claude_agent_sdk.__file__).parent.glob("_bundled/claude*"))
+    # Found without importing the package: that pulls in some 250 modules, which a start-up has no use for.
+    from importlib.util import find_spec
+    spec = find_spec("claude_agent_sdk")
+    found = sorted(Path(spec.origin).parent.glob("_bundled/claude*")) if spec and spec.origin else []
     if not found:
         raise FileNotFoundError("claude-agent-sdk has no bundled Claude Code program on this computer; "
                                 "install Claude Code and run `claude auth login` instead")

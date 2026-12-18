@@ -29,6 +29,10 @@ fn port() -> u16 {
 const DIST: bool = cfg!(sfx_dist);
 /// This app's version. The backend it starts is told, and says so when asked (/whoami).
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// When the app was opened: the backend counts its start-up from here, so its log shows the whole wait.
+static OPENED: std::sync::OnceLock<std::time::SystemTime> = std::sync::OnceLock::new();
+/// Written in place of a version in the setup stamp: check the environment at the next start.
+const RECHECK: &str = "recheck";
 /// The checkout this app was built from. Left out of the downloadable build, which never uses it.
 #[cfg(not(sfx_dist))]
 const CHECKOUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../backend");
@@ -358,12 +362,21 @@ fn start_packaged(app: &AppHandle) {
     let version = app.package_info().version.to_string();
     let done_for = fs::read_to_string(&stamp).unwrap_or_default();
     *state.log.lock().unwrap() = Some(log_path.clone());
-    state.say(if done_for.is_empty() { "installing" } else if done_for.trim() != version { "updating" } else { "checking" });
+    state.say(if done_for.is_empty() {
+        "installing"
+    } else if done_for.trim() != version && done_for.trim() != RECHECK {
+        "updating"
+    } else {
+        "checking"
+    });
 
     // Quick when nothing changed; after an app update it brings the packages in line with the new version.
     // A slow connection can time a download out part-way. What was fetched is kept, so trying again
     // carries on from there: the first setup gets a few goes before giving up.
-    let tries = if done_for.is_empty() { 4 } else { 1 };
+    // With the stamp naming this version and the environment in place there is nothing to bring in line, and
+    // the check is left out: on a disk that has just been started it reads through every installed package.
+    let settled = done_for.trim() == version && python.exists();
+    let tries = if settled { 0 } else if done_for.is_empty() { 4 } else { 1 };
     let mut synced = false;
     for attempt in 0..tries {
         let log = fs::OpenOptions::new().create(true).write(true).truncate(attempt == 0).append(attempt > 0).open(&log_path);
@@ -411,10 +424,14 @@ fn start_packaged(app: &AppHandle) {
         let _ = fs::write(&stamp, &version);
     }
     state.say("starting");
+    let began = std::time::Instant::now();
 
     let mut cmd = serve(&python, &backend);
     cmd.env("SFX_HOME", support.join("data")).env("PYTHONPYCACHEPREFIX", support.join("pycache"));
     cmd.env("SFX_APP_VERSION", VERSION);
+    if let Ok(t) = OPENED.get_or_init(std::time::SystemTime::now).duration_since(std::time::UNIX_EPOCH) {
+        cmd.env("SFX_APP_OPENED", format!("{:.3}", t.as_secs_f64()));
+    }
     let backend_log = support.join("backend.log");
     if let Ok((out, err)) = File::create(&backend_log).and_then(|f| Ok((f.try_clone()?, f))) {
         cmd.stdout(out).stderr(err);
@@ -428,6 +445,10 @@ fn start_packaged(app: &AppHandle) {
             }
             // It runs until the app quits. If it stops by itself, say so instead of waiting for ever.
             if wait_kept(&state).is_some() && !state.quitting.load(Ordering::SeqCst) {
+                // One that stops straight away may have a damaged environment: the next start checks it.
+                if settled && began.elapsed() < Duration::from_secs(60) {
+                    let _ = fs::write(&stamp, RECHECK);
+                }
                 fail(format!(
                     "the search engine stopped unexpectedly. Quit SFX Librarian and open it again. Details are in {}",
                     backend_log.display()
@@ -516,6 +537,7 @@ pub fn run() {
         .manage(Backend::default())
         .invoke_handler(tauri::generate_handler![setup_state, setup_detail, update_check, update_install, reveal])
         .setup(|app| {
+            OPENED.get_or_init(std::time::SystemTime::now);
             #[cfg(target_os = "linux")]
             if DIST {
                 register_launcher();
