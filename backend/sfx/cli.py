@@ -304,14 +304,16 @@ def cmd_serve(a):
     def say(line):   # plain ASCII: on Windows this log is not written as UTF-8
         print(line, flush=True)
 
-    t0 = time.time()
-    say("Loading the search engine's code")
+    # Counted from when the app was opened (the app says when), so the log shows the whole wait.
+    t0 = float(os.environ.get("SFX_APP_OPENED") or 0) or time.time()
+    say(f"Loading the search engine's code ({time.time() - t0:.1f} s since the app opened)")
     import uvicorn
     import fastapi  # noqa: F401  (the slow part of the imports)
-    say("Opening the library index")
+    say(f"Opening the library index ({time.time() - t0:.1f} s)")
+    os.environ.setdefault("SFX_LIST_FIRST", "1")   # the window's first list before the sound-matching warm-up
     from . import api
     api.start_watching()
-    say(f"Starting to answer on port {a.port} ({time.time() - t0:.0f} s so far)")
+    say(f"Starting to answer on port {a.port} ({time.time() - t0:.1f} s)")
 
     uvicorn.run("sfx.api:app", host=config.HOST, port=a.port, log_level="warning" if a.quiet else "info")
 

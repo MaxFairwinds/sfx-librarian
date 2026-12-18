@@ -912,15 +912,15 @@ async function start() {
     showEmpty(setup === "installing" ? "Setting up for first use: downloading the search engine (about 1.5 GB). This takes a few minutes and happens once."
       : setup === "updating" ? "Finishing the update: bringing the search engine in line with the new version…"
       : setup === "checking" ? "Checking the search engine…"
-      : setup === "starting" ? (i < 40 ? "Starting the search engine…" : "Starting the search engine. The first start after setup can take a minute or two.")
+      : setup === "starting" ? (i < 80 ? "Starting the search engine…" : "Starting the search engine. The first start after setup can take a minute or two.")
       : setup.startsWith("failed: ") ? `Setup problem: ${setup.slice(8)}`
-      : i < 40 ? "Starting the search backend…" : "The search backend is not answering on port 47810. Start it with: uv run sfx serve", detail);
-    await new Promise((r) => setTimeout(r, 500));
+      : i < 80 ? "Starting the search backend…" : "The search backend is not answering on port 47810. Start it with: uv run sfx serve", detail);
+    await new Promise((r) => setTimeout(r, 250));
   }
   ready = true;
-  await refreshFacets();
   els.q.value = new URLSearchParams(location.search).get("q") ?? ""; // lets a link or script open the app on a query
-  await runSearch();
+  // The list and the filter menus are asked for together: neither waits for the other.
+  await Promise.all([runSearch(), refreshFacets()]);
   els.q.focus();
   setInterval(pollStatus, 2000);
 }

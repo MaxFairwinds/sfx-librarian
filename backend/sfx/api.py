@@ -1,6 +1,7 @@
 """Local HTTP API. Serves the app UI and the spotting scripts from one index."""
 from __future__ import annotations
 
+import functools
 import os
 import threading
 import time
@@ -31,6 +32,8 @@ qmodel = vectors.QueryModel()
 
 def _semantic(c) -> bool:
     """True when vector search can run right now. Starts loading the model if there are vectors to search."""
+    if not _warm_gate.is_set():
+        return False   # the window's first list comes before the vectors are read
     vindex.refresh(c)
     return len(vindex) > 0 and qmodel.ensure(vindex.model)
 
@@ -65,7 +68,38 @@ def _warm():
         pass
 
 
-threading.Thread(target=_warm, daemon=True).start()
+# Reading the vectors, loading the model and asking Claude Code who is signed in are heavy on a disk that has
+# just been started: begun together with the app, they hold up the window's first list for many seconds. So
+# `sfx serve` (which sets SFX_LIST_FIRST) lets the first list go out before any of it, or starts after
+# LIST_FIRST seconds if no list is asked for. Anything else that imports this module warms up at once.
+LIST_FIRST = 20
+_warm_gate = threading.Event()
+if not os.environ.get("SFX_LIST_FIRST"):
+    _warm_gate.set()
+_born = time.time()
+
+
+def _warm_when_listed():
+    _warm_gate.wait(LIST_FIRST)
+    _warm_gate.set()
+    _warm()
+
+
+threading.Thread(target=_warm_when_listed, daemon=True).start()
+
+
+def _lists(fn):
+    """Marks the route that fills the window's list: once it has answered, the warm-up may start."""
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            if not _warm_gate.is_set():
+                _warm_gate.set()
+                opened = float(os.environ.get("SFX_APP_OPENED") or 0) or _born
+                print(f"First list sent {time.time() - opened:.1f} s after the app opened", flush=True)
+    return run
 
 
 def _file(c, file_id: int):
@@ -93,6 +127,7 @@ def _filters(category, source_id, min_duration, max_duration, channels, sample_r
 
 
 @app.get("/search")
+@_lists
 def search(q: str = "", mode: str = "auto", category: str | None = None, source_id: int | None = None,
            min_duration: float | None = None, max_duration: float | None = None,
            channels: int | None = None, sample_rate: int | None = None, collection_id: int | None = None,
