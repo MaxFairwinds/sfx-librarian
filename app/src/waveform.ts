@@ -5,6 +5,7 @@ export class Waveform {
   time = 0;
   onSeek: (t: number) => void = () => {};
   private ctx: CanvasRenderingContext2D;
+  private drawn: unknown[] = [];
 
   constructor(private canvas: HTMLCanvasElement) {
     this.ctx = canvas.getContext("2d")!;
@@ -27,6 +28,10 @@ export class Waveform {
     const dpr = window.devicePixelRatio || 1;
     const w = canvas.clientWidth, h = canvas.clientHeight;
     if (!w || !h) return;
+    // Asked for on every frame: nothing is painted again unless what it shows has changed.
+    const now = [this.peaks, this.duration, this.time, w, h, dpr];
+    if (now.every((v, i) => v === this.drawn[i])) return;
+    this.drawn = now;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
     }

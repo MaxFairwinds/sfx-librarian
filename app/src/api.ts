@@ -70,7 +70,7 @@ export const api = {
   },
   facets: () => req<Facets>("/facets"),
   status: () => req<Status>("/status"),
-  peaks: (id: number, signal?: AbortSignal) => req<{ duration: number; peaks: number[] }>(`/file/${id}/peaks`, { signal }),
+  peaks: (id: number, signal?: AbortSignal, ahead = false) => req<{ duration: number; peaks: number[] }>(`/file/${id}/peaks${ahead ? "?ahead=true" : ""}`, { signal }),
   dragPath: (id: number) => req<{ path: string }>(`/file/${id}/drag`),
   /** A WAV of just the part of a sound from `start` to `end` seconds, written to the cache; its path. */
   regionPath: (id: number, start: number, end: number) => req<{ path: string }>("/export-region", json("POST", { file_id: id, start, end })),

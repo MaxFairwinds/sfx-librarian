@@ -390,12 +390,27 @@ def file_original(file_id: int):
         return FileResponse(_on_disk(_file(c, file_id)))
 
 
+# The window shows one waveform at a time. Reading through a long file for one takes seconds, and each
+# request for another sound's waveform makes the ones still being read pointless: they stop, instead of
+# holding the disk while the wanted one waits behind them.
+_peaks_turn = 0
+
+
 @app.get("/file/{file_id}/peaks")
-def file_peaks(file_id: int, n: int = 2000):
+def file_peaks(file_id: int, n: int = 2000, ahead: bool = False):
+    """ahead: asked for in advance (the sounds next in the list), so the wanted one's reading is left alone
+    and this one gives way as soon as another is wanted."""
+    global _peaks_turn
+    if not ahead:
+        _peaks_turn += 1
+    turn = _peaks_turn
     with conn() as c:
         row = _file(c, file_id)
         try:
-            return {"duration": row["duration"], "peaks": audio.get_peaks(c, file_id, _on_disk(row), max(100, min(n, 8000)))}
+            return {"duration": row["duration"],
+                    "peaks": audio.get_peaks(c, file_id, _on_disk(row), max(100, min(n, 8000)), lambda: turn != _peaks_turn)}
+        except audio.Superseded:
+            raise HTTPException(409, "another waveform was asked for")
         except HTTPException:
             raise
         except Exception as e:
