@@ -298,6 +298,32 @@ def cmd_assistant_login(a):
         sys.exit(str(e))
 
 
+def cmd_waveforms(a):
+    from . import audio
+
+    def progress(p):
+        rate = p["done"] / max(p["seconds"], 1e-6)
+        line = (f"{p['done']}/{p['total']} files, {rate:.1f}/s, {p['failed']} unreadable, "
+                f"about {(p['total'] - p['done']) / max(rate, 1e-6) / 60:.0f} min left")
+        # On a terminal the line is redrawn in place; into a log file each report is a line of its own.
+        sys.stderr.write(f"\r{line}   " if sys.stderr.isatty() else line + "\n")
+        sys.stderr.flush()
+
+    if a.worklist:
+        print(f"{audio.waveforms_worklist(a.worklist, a.under)} files listed in {a.worklist}")
+        return
+    if a.read:
+        print(", ".join(f"{k} {v}" for k, v in audio.waveforms_read(a.read).items()))
+        return
+    if a.to:
+        if not a.index:
+            sys.exit("--to needs --index: the list written with --worklist")
+        t = audio.waveforms_to(a.to, a.index, a.workers, a.limit, progress)
+    else:
+        t = audio.waveforms_here(a.limit, progress)
+    print(", ".join(f"{k} {v}" for k, v in t.items()))
+
+
 def cmd_serve(a):
     # Said step by step, because the first start after an install or update can take a while: the app's window
     # shows the latest line while it waits.
@@ -346,6 +372,17 @@ def main():
     s.add_argument("--index", help="with --to: the worklist (or index) to take the file list from")
     s.add_argument("--read", metavar="FILE", help="read results written with --to into this Mac's index")
     s.set_defaults(fn=cmd_embed)
+    s = sub.add_parser("waveforms", help="work out the waveform of every sound ahead of time, here or on another "
+                                         "Mac that has the sounds; resumable")
+    s.add_argument("--limit", type=int, help="at most this many files in this run")
+    s.add_argument("--worklist", metavar="FILE", help="write the files that need a waveform to FILE, for another Mac")
+    s.add_argument("--under", help="with --worklist: the folder on the other Mac that holds the library folders")
+    s.add_argument("--to", metavar="FILE", help="on another Mac: work through the list in --index and write the "
+                                                "waveforms to FILE")
+    s.add_argument("--index", help="with --to: the list written with --worklist")
+    s.add_argument("--workers", type=int, default=4, help="with --to: how many files to read at once")
+    s.add_argument("--read", metavar="FILE", help="take waveforms written with --to into this computer's index")
+    s.set_defaults(fn=cmd_waveforms)
     s = sub.add_parser("write-back", help="write edited metadata into the audio files (lists only, unless --apply)")
     s.add_argument("--ids", type=int, nargs="+", help="file ids; default is every file edited in the app")
     s.add_argument("--apply", action="store_true", help="actually modify the files")

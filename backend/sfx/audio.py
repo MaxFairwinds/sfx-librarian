@@ -133,6 +133,127 @@ def get_peaks(conn: sqlite3.Connection, file_id: int, path: str, n: int = 2000, 
     return [round(float(v) / 255, 3) for v in data]
 
 
+# --- every waveform ahead of time ---------------------------------------------
+# A waveform is otherwise worked out when a sound is first opened, which reads the whole file: seconds for a
+# long one, more on a slow disk. Working them all out is a read of the entire library, hours of it, so it can
+# be done on another Mac that has the sounds: `waveforms_worklist` lists the files here, `waveforms_to` works
+# through that list there and writes a small file, `waveforms_read` takes it in here. Matched by content hash.
+PEAKS_N = 2000   # what the window asks for
+
+
+def _need_peaks(conn: sqlite3.Connection) -> list:
+    """One readable file per distinct content that has no waveform yet."""
+    return conn.execute(
+        """SELECT min(f.id) AS id, f.path, f.hash, f.root_id FROM files f
+           WHERE f.missing = 0 AND f.error IS NULL AND f.hash IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM peaks p WHERE p.file_id = f.id AND p.n = ?)
+           GROUP BY f.hash ORDER BY f.root_id, f.path""", (PEAKS_N,)).fetchall()
+
+
+def waveforms_worklist(out_path: str, parent: str | None) -> int:
+    """Write the files that need a waveform to a small file. With `parent`, their paths are as on the other
+    Mac: each library folder directly inside `parent`."""
+    from . import db
+
+    conn = db.connect()
+    try:
+        roots = {r["id"]: r["path"].rstrip("/") for r in conn.execute("SELECT id, path FROM roots")}
+        out = sqlite3.connect(out_path)
+        out.execute("DROP TABLE IF EXISTS files")
+        out.execute("CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT, hash TEXT)")
+        n = 0
+        for r in _need_peaks(conn):
+            path, root = r["path"], roots.get(r["root_id"])
+            if parent and root and path.startswith(root):
+                path = os.path.join(parent, os.path.basename(root)) + path[len(root):]
+            out.execute("INSERT INTO files VALUES (?,?,?)", (r["id"], path, r["hash"]))
+            n += 1
+        out.commit()
+        out.close()
+        return n
+    finally:
+        conn.close()
+
+
+def _peaks_job(job: tuple[str, str]):
+    path, digest = job
+    try:
+        return digest, compute_peaks(path, PEAKS_N).tobytes()
+    except Exception:
+        return digest, None
+
+
+def waveforms_to(out_path: str, list_path: str, workers: int = 4, limit: int | None = None, progress=None) -> dict:
+    """Work out the waveform of every file in the list at `list_path` and write them to `out_path`.
+    Resumable: what `out_path` already holds is skipped; a file that could not be read is tried again."""
+    from concurrent.futures import ProcessPoolExecutor
+
+    src = sqlite3.connect(f"file:{list_path}?mode=ro", uri=True)
+    out = sqlite3.connect(out_path)
+    out.execute("CREATE TABLE IF NOT EXISTS waveforms (hash TEXT PRIMARY KEY, n INTEGER, data BLOB)")
+    done = {r[0] for r in out.execute("SELECT hash FROM waveforms WHERE data IS NOT NULL")}
+    todo = [(p, h) for p, h in src.execute("SELECT path, hash FROM files ORDER BY id") if h not in done]
+    src.close()
+    if limit:
+        todo = todo[:limit]
+    totals = {"todo": len(todo), "drawn": 0, "failed": 0, "seconds": 0.0}
+    t0, report = time.time(), progress or (lambda _: None)
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        for k, (digest, data) in enumerate(pool.map(_peaks_job, todo, chunksize=4), 1):
+            out.execute("INSERT OR REPLACE INTO waveforms VALUES (?,?,?)", (digest, PEAKS_N, data))
+            totals["drawn" if data else "failed"] += 1
+            if k % 100 == 0 or k == len(todo):
+                out.commit()
+                totals["seconds"] = round(time.time() - t0, 1)
+                report({"done": k, "total": len(todo), "seconds": totals["seconds"], "failed": totals["failed"]})
+    out.commit()
+    out.close()
+    return totals
+
+
+def waveforms_read(path: str) -> dict:
+    """Take waveforms worked out elsewhere into this index, for every file with the same content that has
+    none yet."""
+    from . import db
+
+    conn = db.connect()
+    try:
+        src = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        got = dict(src.execute("SELECT hash, data FROM waveforms WHERE data IS NOT NULL AND n = ?", (PEAKS_N,)))
+        src.close()
+        want = conn.execute(
+            """SELECT f.id, f.hash FROM files f WHERE f.hash IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM peaks p WHERE p.file_id = f.id AND p.n = ?)""", (PEAKS_N,)).fetchall()
+        hits = [(r["id"], PEAKS_N, got[r["hash"]]) for r in want if r["hash"] in got]
+        for i in range(0, len(hits), 5000):   # in parts, so the app is not kept waiting to write
+            part = hits[i:i + 5000]
+            db.write(conn, lambda: conn.executemany("INSERT OR REPLACE INTO peaks (file_id, n, data) VALUES (?,?,?)", part))
+        return {"in_file": len(got), "taken_in": len(hits), "still_without": len(want) - len(hits)}
+    finally:
+        conn.close()
+
+
+def waveforms_here(limit: int | None = None, progress=None) -> dict:
+    """Work out every missing waveform on this computer, one file at a time."""
+    from . import db
+
+    conn = db.connect()
+    try:
+        todo = _need_peaks(conn)[:limit]
+        totals, t0 = {"todo": len(todo), "drawn": 0, "failed": 0}, time.time()
+        for k, r in enumerate(todo, 1):
+            try:
+                get_peaks(conn, r["id"], r["path"], PEAKS_N)
+                totals["drawn"] += 1
+            except Exception:
+                totals["failed"] += 1
+            if progress and (k % 20 == 0 or k == len(todo)):
+                progress({"done": k, "total": len(todo), "seconds": time.time() - t0, "failed": totals["failed"]})
+        return totals
+    finally:
+        conn.close()
+
+
 # --- exports for dragging ----------------------------------------------------
 
 def _safe(name: str) -> str:

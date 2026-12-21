@@ -12,7 +12,7 @@ const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.ch
 const inTauri = "__TAURI_INTERNALS__" in window;
 const FAVORITES = 1;
 $("btn-reveal").textContent = `Show in ${fileManager}`;
-if (!isMac) { $("key-add").textContent = "Ctrl"; $("drag-file").textContent = "Drag file to your DAW"; }
+if (!isMac) $("key-add").textContent = "Ctrl";
 if (isLinux && inTauri) { $("c-mono").parentElement!.hidden = true; $("key-mono").hidden = true; }
 const PAGE = 100;
 
@@ -24,7 +24,7 @@ const els = {
   play: $<HTMLButtonElement>("btn-play"), time: $("time"), loop: $<HTMLInputElement>("c-loop"),
   mono: $<HTMLInputElement>("c-mono"), auto: $<HTMLInputElement>("c-auto"), vol: $<HTMLInputElement>("c-vol"),
   rate: $<HTMLInputElement>("c-rate"), rateLabel: $("rate-label"), 
-  dragFile: $("drag-file"), reveal: $("btn-reveal"), nowName: $("now-name"), nowDesc: $("now-desc"),
+  reveal: $("btn-reveal"), nowName: $("now-name"), nowDesc: $("now-desc"),
   nowMeta: $("now-meta"), waveMsg: $("wave-msg"), menu: $("menu"), toast: $("toast"),
   scanStatus: $("scan-status"), mode: $<HTMLSelectElement>("f-mode"), similarChip: $("similar-chip"),
   edit: $<HTMLDialogElement>("edit"),
@@ -244,7 +244,6 @@ function loadSound(r: Row, play: boolean) {
   audio.loop = els.loop.checked;
   wave.set([], r.duration ?? 0);
   renderNow(r);
-  els.dragFile.hidden = !inTauri;
   els.reveal.hidden = false;
   els.waveMsg.textContent = r.error ? `This file could not be read (${r.error}).` : "";
   loadSoundMedia(r, play);
@@ -365,11 +364,24 @@ function markDropTarget(id: number | null) {
   overCollection = id;
   for (const el of els.collections.querySelectorAll<HTMLElement>(".coll")) el.classList.toggle("drop", id !== null && el.dataset.id === String(id));
 }
-/** The collection under a point of the window, as the drag events give it. They count in screen pixels on
- *  Windows and in the page's own units on macOS and Linux. */
+// Where the mouse last was, as the page sees it. A drag's own events say where it is in their own way: in
+// screen pixels on Windows, and measured from a corner that is not always the page's (on macOS the title
+// bar can come into it). So the drag's first report is set against where the page last saw the mouse, and
+// the difference is taken off every report after it.
+let mouseAt: [number, number] | null = null;
+let dragShift: [number, number] | null = null;
+document.addEventListener("mousemove", (e) => { mouseAt = [e.clientX, e.clientY]; }, true);
+document.addEventListener("mousedown", (e) => { mouseAt = [e.clientX, e.clientY]; }, true);
+document.addEventListener("dragstart", (e) => { mouseAt = [e.clientX, e.clientY]; }, true);
+/** The collection under a point of the window, as the drag events give it. */
 function collectionAt(x: number, y: number): number | null {
   const k = isWindows ? devicePixelRatio : 1;
-  const id = document.elementFromPoint(x / k, y / k)?.closest<HTMLElement>("#collections .coll")?.dataset.id;
+  x /= k; y /= k;
+  if (!dragShift) {
+    const dx = mouseAt ? x - mouseAt[0] : 0, dy = mouseAt ? y - mouseAt[1] : 0;
+    dragShift = Math.abs(dx) < 80 && Math.abs(dy) < 80 ? [dx, dy] : [0, 0]; // further off than that is not the same spot
+  }
+  const id = document.elementFromPoint(x - dragShift[0], y - dragShift[1])?.closest<HTMLElement>("#collections .coll")?.dataset.id;
   return id ? +id : null;
 }
 async function dropOnCollection(id: number, rows: Row[]) {
@@ -390,6 +402,7 @@ async function dragOut(getPaths: () => Promise<string[]>, rows: Row[]) {
   try {
     draggingOut = true; // a sound dragged out and let go over this window is not a file dropped on the app
     dragged = rows;
+    dragShift = null;
     await startDrag({ item: await getPaths(), icon: dragIcon, mode: "copy" }, (ev) => {
       // Let go over a collection: that is filing the sound, not using it.
       const filed = overCollection !== null;
@@ -414,7 +427,6 @@ els.rows.addEventListener("dragstart", (e) => {
   const rows = picked.has(i) && picked.size > 1 ? targets() : [results[i]]; // dragging one of several picked rows takes them all
   void dragOut(() => Promise.all(rows.map(dragPathFor)), rows);
 });
-els.dragFile.addEventListener("dragstart", (e) => { e.preventDefault(); if (current) { const r = current; void dragOut(async () => [await dragPathFor(r)], [r]); } });
 
 // ---------------------------------------------------------------- favorites, collections, menu
 async function toggleFav(i: number) {
@@ -746,7 +758,8 @@ els.collections.addEventListener("click", (e) => {
   if (!c) return;
   collectionId = c.dataset.id ? +c.dataset.id : null;
   renderCollections();
-  void runSearch();
+  // A list put up by the assistant or by "More like this" gives way: the collection is what was asked for.
+  if (similar) setSimilar(null); else void runSearch();
 });
 els.collections.addEventListener("contextmenu", (e) => {
   const c = (e.target as HTMLElement).closest<HTMLElement>(".coll");

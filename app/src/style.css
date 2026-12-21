@@ -83,7 +83,6 @@ kbd { background: var(--panel2); border: 1px solid var(--line); border-radius: 3
 .slider { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
 .slider input { width: 90px; accent-color: var(--accent); }
 #rate-label { font-variant-numeric: tabular-nums; min-width: 100px; }
-.dragchip { border: 1px dashed var(--accent); color: var(--accent); border-radius: 5px; padding: 3px 10px; cursor: grab; white-space: nowrap; }
 
 #menu { position: fixed; z-index: 10; background: var(--panel2); border: 1px solid var(--line); border-radius: 7px; padding: 4px; min-width: 190px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); }
 #menu div { padding: 4px 10px; border-radius: 4px; white-space: nowrap; }
