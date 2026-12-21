@@ -82,8 +82,13 @@ def parse_range(header: str | None, total: int) -> tuple[int, int] | None:
 
 # --- waveform peaks ---------------------------------------------------------
 
-def compute_peaks(path: str, n: int = 2000) -> np.ndarray:
-    """Peak (max abs, all channels) in n buckets, as uint8."""
+class Superseded(Exception):
+    """The waveform being worked out is no longer the one wanted."""
+
+
+def compute_peaks(path: str, n: int = 2000, stale=None) -> np.ndarray:
+    """Peak (max abs, all channels) in n buckets, as uint8. A long file takes seconds to read through, more on
+    a busy disk: `stale`, asked between blocks, says when nobody is waiting for it any more."""
     with sf.SoundFile(path) as f:
         frames = f.frames
         if frames <= 0:
@@ -94,6 +99,8 @@ def compute_peaks(path: str, n: int = 2000) -> np.ndarray:
             edges = (np.arange(n + 1, dtype=np.int64) * frames) // n  # first frame of each bucket
             pos = 0
             while pos < frames:
+                if stale and stale():
+                    raise Superseded
                 block = f.read(1 << 18, dtype="float32", always_2d=True)
                 if not len(block):
                     break
@@ -106,6 +113,8 @@ def compute_peaks(path: str, n: int = 2000) -> np.ndarray:
         else:  # very long file: sample a window per bucket instead of decoding everything
             win = 8192
             for i in range(n):
+                if stale and i % 16 == 0 and stale():
+                    raise Superseded
                 f.seek(int(i * frames / n))
                 block = f.read(win, dtype="float32", always_2d=True)
                 if len(block):
@@ -113,12 +122,12 @@ def compute_peaks(path: str, n: int = 2000) -> np.ndarray:
     return (np.clip(peaks, 0, 1) * 255).astype(np.uint8)
 
 
-def get_peaks(conn: sqlite3.Connection, file_id: int, path: str, n: int = 2000) -> list[float]:
+def get_peaks(conn: sqlite3.Connection, file_id: int, path: str, n: int = 2000, stale=None) -> list[float]:
     row = conn.execute("SELECT data FROM peaks WHERE file_id = ? AND n = ?", (file_id, n)).fetchone()
     if row:
         data = np.frombuffer(row["data"], dtype=np.uint8)
     else:
-        data = compute_peaks(path, n)
+        data = compute_peaks(path, n, stale)
         conn.execute("INSERT OR REPLACE INTO peaks (file_id, n, data) VALUES (?,?,?)", (file_id, n, data.tobytes()))
         conn.commit()
     return [round(float(v) / 255, 3) for v in data]

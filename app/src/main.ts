@@ -281,12 +281,20 @@ function loadSoundMedia(r: Row, play: boolean) {
 
   peaksAbort?.abort();
   peaksAbort = new AbortController();
-  api.peaks(r.id, peaksAbort.signal).then((p) => {
+  const signal = peaksAbort.signal;
+  api.peaks(r.id, signal).then(async (p) => {
     if (current?.id !== r.id) return;
     wave.peaks = p.peaks;
     if (p.duration) wave.duration = p.duration;
     wave.draw();
-  }).catch((e) => { if (current?.id === r.id && e.name !== "AbortError") els.waveMsg.textContent = `No waveform: ${e.message}`; });
+    // The next sounds down the list get their waveforms worked out now, one at a time, so stepping on
+    // with the arrow keys finds them ready. Choosing any other sound stops this.
+    const at = results.findIndex((x) => x.id === r.id);
+    for (const next of at < 0 ? [] : results.slice(at + 1, at + 3)) {
+      if (signal.aborted || next.error) break;
+      await api.peaks(next.id, signal, true).catch(() => null);
+    }
+  }).catch((e) => { if (current?.id === r.id && !signal.aborted) els.waveMsg.textContent = `No waveform: ${e.message}`; });
 
   // Get the Logic-ready path ahead of time so a drag can start the instant the mouse moves.
   clearTimeout(prefetchTimer);
@@ -325,7 +333,8 @@ function tick() {
   if (current) {
     wave.time = audio.currentTime;
     wave.draw();
-    els.time.textContent = `${fmtTime(audio.currentTime)} / ${fmtTime(wave.duration)}`;
+    const clock = `${fmtTime(audio.currentTime)} / ${fmtTime(wave.duration)}`;
+    if (els.time.textContent !== clock) els.time.textContent = clock;
   }
   requestAnimationFrame(tick);
 }
@@ -349,15 +358,45 @@ function activeProject(): Collection | null {
 }
 
 let draggingOut = false;
+// The sounds being dragged, and the collection in the sidebar they are over: let go there, they join it.
+let dragged: Row[] = [];
+let overCollection: number | null = null;
+function markDropTarget(id: number | null) {
+  overCollection = id;
+  for (const el of els.collections.querySelectorAll<HTMLElement>(".coll")) el.classList.toggle("drop", id !== null && el.dataset.id === String(id));
+}
+/** The collection under a point of the window, as the drag events give it. They count in screen pixels on
+ *  Windows and in the page's own units on macOS and Linux. */
+function collectionAt(x: number, y: number): number | null {
+  const k = isWindows ? devicePixelRatio : 1;
+  const id = document.elementFromPoint(x / k, y / k)?.closest<HTMLElement>("#collections .coll")?.dataset.id;
+  return id ? +id : null;
+}
+async function dropOnCollection(id: number, rows: Row[]) {
+  const name = facets.collections.find((c) => c.id === id)?.name ?? "the collection";
+  try {
+    await Promise.all(rows.map((r) => api.setInCollection(id, r.id, true)));
+    if (id === FAVORITES) for (const r of rows) {
+      r.fav = 1;
+      const i = results.indexOf(r);
+      if (i >= 0) rowEl(i)?.querySelector(".star")?.classList.add("on");
+    }
+    await refreshFacets();
+    toast(`Added ${rows.length === 1 ? "1 sound" : `${rows.length.toLocaleString()} sounds`} to ${name}`);
+  } catch (e) { toast((e as Error).message); }
+}
 async function dragOut(getPaths: () => Promise<string[]>, rows: Row[]) {
   if (!inTauri) { toast("Dragging files out works in the Mac app, not in the browser."); return; }
   try {
     draggingOut = true; // a sound dragged out and let go over this window is not a file dropped on the app
+    dragged = rows;
     await startDrag({ item: await getPaths(), icon: dragIcon, mode: "copy" }, (ev) => {
-      window.setTimeout(() => (draggingOut = false), 300);
+      // Let go over a collection: that is filing the sound, not using it.
+      const filed = overCollection !== null;
+      window.setTimeout(() => { draggingOut = false; markDropTarget(null); }, 300);
       // Dropped while a project collection is open: record that the sound was used in it.
       const project = activeProject();
-      if (ev.result !== "Dropped") return;
+      if (ev.result !== "Dropped" || filed) return;
       api.activity(rows.map((r) => r.id), "dragged");
       if (project) void markUsed(rows, project.name, true);
     });
@@ -601,7 +640,18 @@ async function dropped(paths: string[]) {
 if (inTauri) {
   void getCurrentWebview().onDragDropEvent((ev) => {
     const hint = $("drop-hint");
-    if (draggingOut) { hint.hidden = true; return; }
+    if (draggingOut) {
+      hint.hidden = true;
+      const p = ev.payload;
+      if (p.type === "enter" || p.type === "over") markDropTarget(collectionAt(p.position.x, p.position.y));
+      else if (p.type === "leave") markDropTarget(null);
+      else if (p.type === "drop") {
+        const id = collectionAt(p.position.x, p.position.y);
+        markDropTarget(id); // kept until the drag's own end is told, so it is not also counted as used
+        if (id !== null && dragged.length) void dropOnCollection(id, dragged);
+      }
+      return;
+    }
     if (ev.payload.type === "enter" || ev.payload.type === "over") hint.hidden = false;
     else if (ev.payload.type === "leave") hint.hidden = true;
     else if (ev.payload.type === "drop") { hint.hidden = true; void dropped(ev.payload.paths).catch((e) => toast((e as Error).message)); }
