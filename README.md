@@ -149,7 +149,7 @@ The app notes which sounds you listen to for a couple of seconds and which you d
 
 It runs through the Claude Agent SDK on your own Claude subscription and counts against that plan's usage limits. If Claude is not signed in on this Mac, the assistant panel shows a Sign in to Claude button: it opens a Terminal window running Claude Code's own sign-in, which opens your browser. The app never sees your password; the sign-in is kept by Claude Code, and a Mac where Claude Code is already signed in needs no sign-in at all. From a checkout, `uv run sfx assistant-login` in `backend/` does the same.
 
-The model is Claude Haiku 5.5; set `SFX_ASSISTANT_MODEL` (for example `claude-sonnet-5-5`) to change it. If `ANTHROPIC_API_KEY` is set in the environment the backend starts in, Claude uses that key and bills it instead of the subscription.
+The model is Claude Sonnet 5.5; set `SFX_ASSISTANT_MODEL` (for example `claude-haiku-5-5`, which is faster and uses less of the subscription) to change it. If `ANTHROPIC_API_KEY` is set in the environment the backend starts in, Claude uses that key and bills it instead of the subscription.
 
 ## Curating
 

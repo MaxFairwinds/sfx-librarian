@@ -24,7 +24,7 @@ from pydantic import BaseModel
 
 from . import config, desktop, features, hear, search
 
-MODEL = os.environ.get("SFX_ASSISTANT_MODEL", "claude-haiku-5-5")
+MODEL = os.environ.get("SFX_ASSISTANT_MODEL", "claude-sonnet-5-5")
 MAX_SHOWN = 200
 # Chats are kept apart from index.db, so replacing the index (say with one embedded on another Mac) keeps them.
 CHATS_DB = config.HOME / "chats.db"
