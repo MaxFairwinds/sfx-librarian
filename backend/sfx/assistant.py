@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import threading
@@ -22,7 +23,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import config, desktop, features, hear, search
+from . import config, desktop, features, hear, search, traits
 
 MODEL = os.environ.get("SFX_ASSISTANT_MODEL", "claude-sonnet-5-5")
 MAX_SHOWN = 200
@@ -34,7 +35,20 @@ to find sound effects in their own libraries and drag them into their DAW. You h
 you can explain how the app works.
 
 How to work:
-- Search with search_sounds. `query` is keywords matched against names, descriptions, categories and folder names: \
+- For a particular sound ("a ceramic cup turning on a saucer", "distant water, no engines"), start with find_by_sound. \
+It holds every file in the library against several descriptions of the sound, whatever the files are called, and puts \
+the best fits in the list in groups by how they sound: the user plays one of each group and opens the one that is \
+right. Looking the user's own words up in file names is not what they need you for; the search box does that. Work \
+out what physically makes the sound, and give four to eight descriptions of it: the event, its bare physics, and other \
+things that sound the same.
+- Everything the user says about the sound goes into that call. "No engines", "it is 1900": without engine. "Distant": \
+distance distant. "Too much reverb", "dry": room dry. "Outside": place outdoors. "Water that ...": has water. These are \
+checked against the whole length of every recording, and against what its name says. They are right about eight or nine \
+times in ten, so a few wrong ones get through and a few good ones are left out; if a list comes out short, say so and \
+loosen one of them. They describe a whole recording. When only one thing in it is distant ("distant metal"), say \
+that in a description and leave distance out. Asking for two or three things at once leaves few recordings: ask for \
+the one that matters most, or find them apart and layer them. They carry over to your next search for the same sound until the user changes them.
+- Search by words with search_sounds, for things with a name (a car model, a library, a file). `query` is keywords matched against names, descriptions, categories and folder names: \
 every word must match, so keep it to one to three words and try synonyms in separate searches. `meaning` is a short \
 plain description of how the sound itself sounds ("heavy wooden door slamming in a large hall"); it is matched \
 against the audio by a sound-matching model, so describe the sound, not the scene or the story. Using both in one \
@@ -55,12 +69,15 @@ softest, longest, shortest) and filter on pitch (pitched, min_pitch_hz, max_pitc
 ranking by relevance, so keep the query specific when you sort.
 - The user only sees what you put in the app's main list, where they audition sounds and drag them into their DAW. \
 There are two ways to fill it, and which one depends on what they asked for:
-  - They ask for a kind of sound ("prairie sounds", "door slams", "what wind do I have"): they want all of them, and \
+  - They name a kind of sound and nothing more ("prairie sounds", "door slams", "what wind do I have"): they want all of them, and \
 choosing among them is their job, not yours. Call show_all_matches with searches that cover the request (the obvious \
 keywords, synonyms as separate searches, and a `meaning` describing the sound). Every search there matches by \
 sound as well as by words, so sounds that fit without the word in their name are included. It puts every match in \
 the list, the closest first, and tells you how many there are and what they are made up of. Never cut such a \
 request down to a handful.
+  - They say what should be in it, what must not be, or how it should sound ("wharf sounds with distant metal and birds, \
+no engines"): find_by_sound, as above. The groups are your answer; say in a line what each is and \
+which you would open first. Do not replace that list with a handful of picks unless they ask you to pick.
   - They ask you to choose ("the best", "one that", "a few options for", a specific moment in their project): search, \
 compare, and call show_sounds with your picks, best first. Say how many other matches there are, so they can ask \
 for all of them.
@@ -72,6 +89,8 @@ What stands in for hearing (you cannot hear; these are what you have instead, ea
 (thud, click, whoosh, rustle, creak, hiss ...). It comes from the audio, not from the name. It names the right \
 family of sound in its first three picks about seven times in ten, so it is a hint: but when a file called \
 "thumps" sounds most like "swish, whoosh", believe neither until you have looked inside.
+- "reads as" is the same model's reading of distance, room and place, and of what is in a longer recording. Call \
+a sound dry, distant or free of engines only when that line or its description says so.
 - sounds_inside opens one recording. Library files often hold many takes, or several different sounds under one \
 name. It lists each separate sound with its time, what the matching model hears it as, and measurements. Use it \
 before you recommend a file for one particular sound, and name the hit you mean, not just the file.
@@ -132,8 +151,18 @@ same sound (a soft body fall on sand or a ball dropped on soil, for that rope). 
 - Before you offer picks for one particular sound, check the front runners with sounds_inside (give it the same \
 `meaning`, and `not_like` if there is something to avoid), drop the ones that turn out to be something else, and \
 point at the hit: "#123@12.40-12.71, the third hit". Offer fewer, checked picks over many unchecked ones.
-- When they say your picks are wrong, do not run the same kind of search again. Ask what was wrong with them and \
-which came closest, put what was wrong in `not_like`, then work outward from the closest ones with similar_sounds.
+- When they turn sounds down in words ("none of those", "too close", "that is a tennis ball"), call mark_not_this with \
+the sounds they mean, before you search again. The note at the top of their message says which of them they listened \
+to: "none of those" means the ones they heard, not a whole list of hundreds. Then change the search by what they \
+said (a filter, a `not_like`, other descriptions), and give the marked ones as less_like and any they liked as \
+more_like. If it is not clear what was wrong, ask. Never answer a rejection with the same search again, and do not \
+drift to another kind of sound: every search after a rejection is still for the sound they first asked for.
+- When a recording is right but for something that comes into it (an engine at the end, voices halfway), use \
+clean_parts: it lists the stretches without it, as links that play and drag out as just that part.
+- When the user is building up a scene from several sounds (a bed, then water, then birds), offer layer_sounds: it puts \
+them in the Layers tray, where they play together and each has its own level. Distant things sit 10 to 18 dB down. \
+Layers of 10 seconds or more go round until stopped; shorter ones come once each time the longest layer starts over, \
+so for birds or bells that should keep going choose a longer recording.
 - my_activity lists the sounds the user actually dragged into their DAW or listened to lately, and says which of them \
 were your picks. Use it when they refer to what they used or liked before ("like the ones I used last time"), and \
 to see what kind of sound they end up choosing. Search results also note sounds they have dragged before.
@@ -171,9 +200,18 @@ combines the keyword ranking and the sound-matching ranking (reciprocal rank fus
 file and folder names, or from the descriptions of sound-alikes when the name says nothing. They can be reviewed, \
 applied or undone in the "Suggested details" dialog.
 - Dragging hands the DAW the original file; formats a DAW may not take (FLAC, MP3, OGG) are converted to a WAV copy \
-first. A selected region of the waveform drags as a 48 kHz, 24-bit WAV of just that part.
+first. One part of a file (a #123@12.40-12.71 link here, or a clean part under the waveform) drags as a 48 kHz, \
+24-bit WAV of just that part.
+- Traits: the Sound button beside the filters narrows the list to sounds with or without engines, voices, birds, water, \
+wind or insects in them, distant or close, dry or reverberant, indoors or outdoors. They are read off the same local \
+matching model; a name or description that says so is believed first. Group by sound sorts any list into groups by \
+how the sounds sound (keys 1 to 9 open a group, 0 shows all). Under the waveform of a long recording, "In it" shows \
+where those things are, and clicking them gives the parts without.
+- Layers: key T, or the right-click menu, puts a sound in the tray above the player. Layers play together (long ones go round, short ones come once a round), each \
+with its own level, and drag out separately, as one mixed WAV, or open in SoundCraft as a track each.
 - Favorites, collections and "used in" marks organise picks. Keys: / search, arrows move and preview, space play, \
-F favorite, X not this, S more like this, E edit details, A assistant, L loop, M mono.
+F favorite, X not this, S more like this, T add to layers, G group by sound, \
+E edit details, A assistant, L loop, M mono.
 - You are Claude ({model}), running through the Claude Agent SDK on the user's own Claude subscription, so your \
 answers count against that plan's limits. What goes to Anthropic: this chat, which includes what your tools \
 return (names, descriptions and measurements of sounds); when spotting a video, still frames of it; and when you \
@@ -187,8 +225,10 @@ How to answer:
 - Refer to a sound by its id written as #123 followed by its name; the app turns #123 into a link that plays it. \
 For one sound inside a file add where it starts, in seconds: #123@12.40 plays from there, and #123@12.40-12.71 \
 plays just that part and drags out as just that part.
+- Never write the names of your tools or their settings; say what they do ("I can look inside it", "without engines").
 - Answer once. Never repeat or restate an answer you have already written in the same reply.
-- Be brief in words, never in sounds. After show_all_matches: say how many sounds are in the list, then describe \
+- Be brief in words, never in sounds. After find_by_sound: a line on what is in the groups and which to open first, by \
+the names the tool gave them. After show_all_matches: say how many sounds are in the list, then describe \
 what is in it in a few lines (the groups: by library, by kind of sound, mono/stereo/surround versions of the same \
 recording, lengths), and name a few to start with. After show_sounds: a sentence or two, then your picks with a few \
 words each on why. No tables or headings.
@@ -225,6 +265,8 @@ def _line(r: dict, full: bool = False) -> str:
         parts.append(f"match starts at {_length(r['match_start'])}")
     if r.get("kinds"):
         parts.append(f"sounds most like: {r['kinds']}")
+    if r.get("reads"):
+        parts.append(f"reads as: {r['reads']}")
     if r.get("avoid"):
         parts.append("MOVED DOWN: named as, or sounds like, what to avoid")
     if full:
@@ -262,7 +304,8 @@ def _run_search(a: dict, mode: str, limit: int, offset: int = 0) -> dict:
                       sample_rate=None, collection_id=collection, include_duplicates=False, limit=limit,
                       offset=offset, meaning=meaning or None, sort=a.get("sort_by") or None,
                       pitched=a.get("pitched"), min_pitch=a.get("min_pitch_hz"), max_pitch=a.get("max_pitch_hz"),
-                      avoid=_not_like(a), like=_ids(a, "more_like"), unlike=_ids(a, "less_like"))
+                      avoid=_not_like(a), like=_ids(a, "more_like"), unlike=_ids(a, "less_like"),
+                      **{k: v or None for k, v in _traits(a).items()})
 
 
 def _ids(a: dict, key: str) -> list[int]:
@@ -273,16 +316,38 @@ def _ids(a: dict, key: str) -> list[int]:
     return [int(x) for x in said if x.isdigit()][:30]
 
 
+def _traits(a: dict) -> dict:
+    """The trait arguments (_TRAITS) however they were written: "outdoors", ["outdoors"], '["outdoors"]', "engines".
+    A word that is none of them is passed on, for the search to say what it takes."""
+    things = {t.rstrip("s"): t for t in traits.HAS}
+    sides = {word for pair in traits.SIDES.values() for word in pair}
+    out: dict = {}
+    for k in _TRAITS:
+        given = a.get(k) or []
+        words = [w for x in (given if isinstance(given, list) else [given]) for w in re.findall(r"[a-z]+", str(x).lower())]
+        if k in ("has", "without"):
+            out[k] = list(dict.fromkeys(things.get(w.rstrip("s"), w) for w in words))
+        else:
+            out[k] = next((w for w in words if w in sides), words[0] if words else None)
+    return out
+
+
 def _not_like(a: dict) -> list[str]:
     given = a.get("not_like") or []
     return [str(x) for x in ([given] if isinstance(given, str) else given) if str(x).strip()]
 
 
 def _kinds(rows: list[dict]) -> list[dict]:
-    """Add to each row what the matching model says the sound is most like (vectors.KINDS): a hint taken from
-    the audio, where everything else Claude reads about a sound comes from its name."""
+    """Add to each row what the matching model says the sound is most like (vectors.KINDS) and how it reads
+    (traits.py): hints taken from the audio, where everything else Claude reads about a sound comes from its name."""
     from . import api
     try:
+        for r in rows:
+            if got := api.vindex.reading([r["id"]]).get(r["id"]):
+                sides, things = got
+                if not {"dry", "reverberant"} & set(sides):
+                    sides = sides + ["not clearly dry or reverberant"]
+                r["reads"] = ", ".join(sides) + (f"; in it: {', '.join(things)}" if things and (r["duration"] or 0) >= 10 else "")
         if rows and api.qmodel.model is not None:
             vecs = api.vindex.vectors([r["id"] for r in rows])
             have = [r for r in rows if r["id"] in vecs]
@@ -293,7 +358,8 @@ def _kinds(rows: list[dict]) -> list[dict]:
     return rows
 
 
-_NARROWING = ("category", "library", "collection", "sort_by", "min_pitch_hz", "max_pitch_hz")
+_TRAITS = ("has", "without", "distance", "room", "place")
+_NARROWING = (*_TRAITS, "category", "library", "collection", "sort_by", "min_pitch_hz", "max_pitch_hz")
 
 
 def _search(a: dict) -> str:
@@ -397,6 +463,76 @@ def _all_matches(a: dict) -> tuple[list[int], str]:
         *[_line(r) for r in _kinds(shown[:25])],
     ]
     return [r["id"] for r in shown], "\n".join(filter(None, told))
+
+
+FOUND = 300   # as many as a search by sound puts in the list
+
+
+def _by_sound(a: dict) -> tuple[list[int], dict[str, float], str]:
+    """Search by sound: (the ids for the app's list, where in the long ones the part that matched begins, what
+    Claude is told: the groups the app shows them in, with a few examples of each)."""
+    from . import api
+    with api.conn() as c:
+        source = _named(c, "sources", a["library"], "library") if a.get("library") else None
+        collection = _named(c, "collections", a["collection"], "collection") if a.get("collection") else None
+    given = lambda k: [str(x) for x in ([a[k]] if isinstance(a.get(k), str) else a.get(k) or [])]
+    res = api.sweep(api.Sweep(
+        sounds=given("sounds"), words=given("words"), **_traits(a),
+        avoid=_not_like(a), like=_ids(a, "more_like"), unlike=_ids(a, "less_like"), min_duration=a.get("min_seconds"),
+        max_duration=a.get("max_seconds"), channels={"mono": 1, "stereo": 2, "multichannel": 3}.get(a.get("channels") or ""),
+        category=a.get("category") or None, source_id=source, collection_id=collection, limit=FOUND))
+    rows = {r["id"]: r for r in res["results"]}
+    if not rows:
+        return [], {}, (f"Nothing fits. {res['searched']} sounds were left to search after the filters; loosen those "
+                        "(has, without, distance, room, place, length) or describe the sound another way.")
+    starts = {str(i): round(r["match_start"], 2) for i, r in rows.items() if r.get("match_start") is not None}
+    told = [f"The app's list now shows {len(rows)} sounds, the best fits first, out of {res['searched']} that passed the filters."]
+    if res["groups"]:
+        told.append(f"The app shows them in {len(res['groups'])} groups by how they sound, in this order; the user plays one "
+                    "of each and opens the group that is right. A group's name is the words its sounds share:")
+        for n, g in enumerate(res["groups"], 1):
+            told.append(f"Group {n}, {g['label']!r}: {len(g['ids'])} sounds" + (f", heard as mostly {g['like']}" if g["like"] else "") + ". For example:")
+            told += ["  " + _line(rows[i]) for i in g["ids"][:3]]
+        in_group = {i: n for n, g in enumerate(res["groups"], 1) for i in g["ids"]}
+        told.append("The closest fits of all, wherever they are grouped:")
+        told += [f"  (group {in_group[r['id']]}) " + _line(r) for r in _kinds(list(rows.values())[:10])]
+    else:
+        told += [_line(r) for r in _kinds(list(rows.values())[:15])]
+    return list(rows), starts, "\n".join(told)
+
+
+def _clean_parts(a: dict) -> str:
+    """The stretches of one recording without certain things in them."""
+    from . import api
+    file_id, _, name = _which({"sound_id": a["sound_id"]})
+    free = [t for t in _traits(a)["without"] if t in traits.HAS]
+    try:
+        got = api.file_timeline(file_id)
+    except HTTPException as e:
+        raise ValueError(str(e.detail)) from e
+    if not got["windows"]:
+        return f"{name} is too short to split into stretches; sounds_inside lists what is in it."
+    out = [f"{name}, 10 seconds at a time. In it, as the matching model reads it: " + (", ".join(got["present"]) or "none of " + ", ".join(traits.HAS)) + "."]
+    for t in got["present"]:
+        out.append(f"{t}: " + ", ".join(f"{hear.clock(s)} to {hear.clock(e)}" for s, e in sorted(
+            traits.spans([(w["start"], w["end"], t in w["in"]) for w in got["windows"]]))))
+    if free:
+        clean = traits.spans([(w["start"], w["end"], not set(free) & set(w["in"])) for w in got["windows"]])
+        out.append(f"Without {' or '.join(free)}, longest first: " + (", ".join(
+            f"#{file_id}@{s:.2f}-{e:.2f} ({e - s:.0f} s)" for s, e in clean[:8]) or "nowhere") + ". Written like that each one is a "
+            "link that plays, and drags out, just that part.")
+    return "\n".join(out)
+
+
+def _turn_down(a: dict, chat_id: int | None) -> str:
+    rows = _rows(_ids(a, "sound_ids"))
+    if not rows:
+        raise ValueError("None of those ids exist.")
+    wanted = " ".join((a.get("wanted") or "").split())[:200]
+    for r in rows:
+        judge(Judged(file_id=r["id"], no=True, wanted=wanted, chat_id=chat_id))
+    return (f"Marked {len(rows)} sounds as not this. From now on give their ids as less_like while the user is after the "
+            "same sound: " + ", ".join(str(r["id"]) for r in rows))
 
 
 def _similar(a: dict) -> str:
@@ -784,6 +920,13 @@ _SEARCH_ARGS = {
     "not_like": {"type": "array", "items": _STR, "description": "What the sound must not be, each a word or a short "
                  "description (\"whoosh\", \"a creaking hinge\"). Sounds named so, and sounds that sound like it, "
                  "move to the end of the results and are marked."},
+    "has": {"type": "array", "items": {"type": "string", "enum": list(traits.HAS)}, "description": "Only sounds with "
+            "these in them."},
+    "without": {"type": "array", "items": {"type": "string", "enum": list(traits.HAS)}, "description": "Only sounds with "
+                "none of these anywhere in them. engine covers motors, vehicles, traffic, trains and aircraft."},
+    "distance": {"type": "string", "enum": list(traits.SIDES["far"]), "description": "Recorded from far away, or close up."},
+    "room": {"type": "string", "enum": list(traits.SIDES["wet"])[::-1], "description": "dry, or with a room, hall or echo on it."},
+    "place": {"type": "string", "enum": list(traits.SIDES["indoor"])},
     "more_like": {**_IDS, "description": "Ids of sounds the user found right for this (starred, dragged, or said so). "
                   "The results are put in an order that leans towards sounds that sound like them."},
     "less_like": {**_IDS, "description": "Ids of sounds the user turned down for this. The order leans away from sounds "
@@ -794,7 +937,7 @@ _SOUND = {"sound_id": {"type": "integer", "description": "A sound in the library
           "start_seconds": _NUM, "end_seconds": _NUM}
 
 
-def _tools(emit):
+def _tools(emit, chat_id: int | None = None):
     """The tool set for one conversation. `emit` sends an event to the chat window."""
     from claude_agent_sdk import tool
 
@@ -838,8 +981,39 @@ def _tools(emit):
         except (ValueError, HTTPException) as e:
             return _text(str(getattr(e, "detail", e)), error=True)
         if ids:
-            emit({"type": "show", "ids": ids, "title": (args.get("title") or "All matches")[:80]})
+            emit({"type": "show", "ids": ids, "title": (args.get("title") or "All matches")[:80], "grouped": True})
         return _text(told, error=not ids)
+
+    async def by_sound(args):
+        try:
+            ids, starts, told = await asyncio.to_thread(_by_sound, args)
+        except (ValueError, KeyError, TypeError, HTTPException) as e:
+            return _text(str(getattr(e, "detail", e)), error=True)
+        if ids:
+            emit({"type": "show", "ids": ids, "title": (args.get("title") or "By sound")[:80], "grouped": True,
+                  **({"starts": starts} if starts else {})})
+        return _text(told)
+
+    async def turn_down(args):
+        out = await wrap(lambda a: _turn_down(a, chat_id))(args)
+        emit({"type": "refresh"})
+        return out
+
+    async def layer(args):
+        given = [x for x in (args.get("layers") or []) if isinstance(x, dict)][:8]
+        rows = {r["id"]: r for r in await asyncio.to_thread(_rows, [int(x["sound_id"]) for x in given if x.get("sound_id")])}
+        layers = []
+        for x in given:
+            if int(x.get("sound_id") or 0) in rows:
+                part = x.get("end_seconds") is not None and float(x["end_seconds"]) > float(x.get("start_seconds") or 0)
+                layers.append({"id": int(x["sound_id"]), "db": max(-40.0, min(float(x.get("level_db") or 0), 0.0)),
+                               **({"start": float(x.get("start_seconds") or 0), "end": float(x["end_seconds"])} if part else {})})
+        if not layers:
+            return _text("None of those ids exist.", error=True)
+        emit({"type": "layers", "layers": layers})
+        return _text("They are in the Layers tray above the player, stopped: " + "; ".join(
+            f"#{x['id']} {rows[x['id']]['name']} at {x['db']:g} dB" for x in layers) + ". The user presses Play layers to hear "
+            "them together, sets the levels by ear, and drags them out separately, as one mixed file, or opens them in SoundCraft.")
 
     async def spot_video(args):
         global _spot_stop
@@ -879,7 +1053,21 @@ def _tools(emit):
         return out
 
     return [
-                tool("search_sounds", "Search the user's sound libraries by keywords, by a description of the sound, or both. "
+        tool("find_by_sound", "Search the whole library by how a sound sounds, whatever the files are called, and put the "
+             f"best fits (up to {FOUND}) in the app's list, sorted into groups the user picks from by ear. The tool for a "
+             "particular sound. Every file is held against each of your descriptions, and with has / without / "
+             "distance / room / place the whole length of every recording is checked.",
+             {"type": "object", "properties": {
+                 "sounds": {"type": "array", "items": _STR, "description": "Four to eight short descriptions of the sound itself, "
+                            "each a different way to get it: the event, its bare physics (\"ceramic scraping on ceramic\"), and "
+                            "other objects that make the same sound (\"a stone lid sliding on a jar\"). No \"not\" or \"without\"."},
+                 "words": {"type": "array", "items": _STR, "description": "Optional: words that make a file likelier when its name "
+                           "or description has them. Never required, so leave out nothing for fear of missing files."},
+                 "title": {**_STR, "description": "A few words naming the list."},
+                 **{k: v for k, v in _SEARCH_ARGS.items() if k in (*_TRAITS, "not_like", "more_like", "less_like", "min_seconds",
+                    "max_seconds", "channels", "category", "library", "collection")}},
+              "required": ["sounds", "title"]})(by_sound),
+        tool("search_sounds", "Search the user's sound libraries by keywords, by a description of the sound, or both. "
              "Returns a page of results for you to read; the user does not see them.",
              {"type": "object", "properties": {**_SEARCH_ARGS,
                  "limit": {"type": "integer", "description": "How many to return (default 15, at most 40)."},
@@ -910,6 +1098,18 @@ def _tools(emit):
              "recording. Give start_seconds and end_seconds for a close-up of one hit. For a few candidates, not "
              "for every result.",
              {"type": "object", "properties": _SOUND})(look),
+        tool("clean_parts", "What is in a long recording, 10 seconds at a time (engines, voices, birds, water, wind, "
+             "insects), and its stretches without the things you name. For a recording that is right but for something "
+             "that comes into it.", {"type": "object", "properties": {"sound_id": {"type": "integer"}, "without": {
+                 "type": "array", "items": {"type": "string", "enum": list(traits.HAS)}}}, "required": ["sound_id"]})(wrap(_clean_parts)),
+        tool("mark_not_this", "Mark sounds the user turned down in what they wrote, as pressing X on them would.",
+             {"type": "object", "properties": {"sound_ids": _IDS, "wanted": {**_STR, "description": "What they were looking "
+                 "for, in a few words."}}, "required": ["sound_ids", "wanted"]})(turn_down),
+        tool("layer_sounds", "Put a few sounds in the app's Layers tray, to be played together (a bed, water, birds, a "
+             "distant horn). Replaces what is in the tray.", {"type": "object", "properties": {"layers": {"type": "array", "items": {
+                 "type": "object", "properties": {"sound_id": {"type": "integer"}, "level_db": {**_NUM, "description": "0 is as "
+                 "recorded; -12 sits well behind."}, "start_seconds": _NUM, "end_seconds": _NUM}, "required": ["sound_id"]}}},
+              "required": ["layers"]})(layer),
         tool("similar_sounds", "Find sounds that sound like a given sound (compares the audio).",
              {"type": "object", "properties": {"sound_id": {"type": "integer"}, "limit": {"type": "integer"}},
               "required": ["sound_id"]})(wrap(_similar)),
@@ -971,11 +1171,16 @@ def _activity(name: str, a: dict) -> str:
                                            + (["not like " + ", ".join(_not_like(a))] if _not_like(a) else [])
                                            + ([f"more like {len(_ids(a, 'more_like'))} you liked"] if _ids(a, "more_like") else [])
                                            + ([f"less like {len(_ids(a, 'less_like'))} you turned down"] if _ids(a, "less_like") else []))
+    if what == "find_by_sound":
+        t = _traits(a)
+        kept = [f"with {x}" for x in t["has"]] + [f"no {x}" for x in t["without"]] + [t[k] for k in ("distance", "room", "place") if t[k]]
+        return "Searching by sound: " + "; ".join(str(x) for x in (a.get("sounds") or [])[:3]) + (f" ({', '.join(kept)})" if kept else "")
     if what in ("sounds_inside", "look_at_sound"):
         which = f"#{a['sound_id']}" if a.get("sound_id") is not None else os.path.basename(str(a.get("path") or "a file"))
         return ("Listening inside " if what == "sounds_inside" else "Looking at a picture of ") + which
     return {"similar_sounds": f"Finding sounds like #{a.get('sound_id')}", "sound_details": "Reading details",
-            "library_overview": "Looking over the libraries", "my_activity": "Checking what you used and marked",
+            "library_overview": "Looking over the libraries", "clean_parts": f"Going through #{a.get('sound_id')} for clean parts",
+            "mark_not_this": "Noting what was not right", "layer_sounds": "Putting sounds in the Layers tray", "my_activity": "Checking what you used and marked",
             "choose_file": "Waiting for you to choose a file",
             "sounds_like_file": "Listening to the file and finding sounds like it", "spot_video": "Spotting the video", "open_in_soundcraft": "Opening the session in SoundCraft", "show_sounds": "Putting picks in the list", "show_all_matches": "Putting every match in the list",
             "add_to_collection": f"Adding to {a.get('collection')}"}.get(what, what)
@@ -1039,17 +1244,23 @@ def _marked_since(chat_id: int) -> str:
             return ""
         no = [(r["file_id"], r["wanted"]) for r in c.execute(
             "SELECT file_id, wanted FROM judged WHERE verdict = 'no' AND created > ? ORDER BY created", (since,))]
+        did = {k: [r[0] for r in c.execute("SELECT file_id FROM activity WHERE kind = ? AND created > ? GROUP BY file_id "
+                                           "ORDER BY MIN(created)", (k, since))] for k in ("played", "dragged")}
     from . import api
     with api.conn() as c:
         yes = [r[0] for r in c.execute("SELECT file_id FROM collection_items WHERE collection_id = ? AND added_at > "
                                        "datetime(?, 'unixepoch') ORDER BY added_at", (search.FAVORITES_ID, since))]
-    rows = {r["id"]: r for r in _rows([*yes, *(i for i, _ in no)][:60])}
+    did["played"] = [i for i in did["played"] if i not in did["dragged"]]
+    rows = {r["id"]: r for r in _rows([*yes, *(i for i, _ in no), *did["dragged"], *did["played"]][:80])}
     name = lambda i: f"#{i} {rows[i]['name']}"
     notes = []
     if yes := [i for i in yes if i in rows][:20]:
         notes.append("starred as a favorite: " + "; ".join(map(name, yes)))
     if no := [(i, w) for i, w in no if i in rows][:20]:
         notes.append("marked as not this: " + "; ".join(name(i) + (f" (in: {w})" if w else "") for i, w in no))
+    for kind, words in (("dragged", "dragged into their DAW: "), ("played", "listened to: ")):
+        if ids := [i for i in did[kind] if i in rows][:20]:
+            notes.append(words + "; ".join(map(name, ids)))
     return f"[Since your last reply the user {'. And '.join(notes)}]" if notes else ""
 
 
@@ -1136,7 +1347,7 @@ class Conversation:
         if event["type"] == "text":
             self.reply["text"] += event["text"]
         elif event["type"] == "show":
-            self.reply["picks"].append({k: event[k] for k in ("ids", "title", "soundcraft", "starts") if k in event})
+            self.reply["picks"].append({k: event[k] for k in ("ids", "title", "soundcraft", "starts", "grouped") if k in event})
         elif event["type"] == "error":
             self.reply["error"] = event["message"]
 
@@ -1152,7 +1363,7 @@ class Conversation:
 
     def _options(self):
         from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server
-        tools = _tools(self._emit)
+        tools = _tools(self._emit, self.chat_id)
         config.HOME.mkdir(parents=True, exist_ok=True)
         return ClaudeAgentOptions(
             model=MODEL, system_prompt=SYSTEM, cwd=str(config.HOME), include_partial_messages=True,

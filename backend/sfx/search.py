@@ -58,6 +58,7 @@ class Filters:
     pitched: bool | None = None      # True: only sounds with one clear pitch; False: only unpitched ones
     min_pitch: float | None = None   # Hz
     max_pitch: float | None = None
+    keep: set[int] | None = None     # only these sounds: what is left after asking for traits (traits.py)
 
     @property
     def order(self) -> str | None:
@@ -96,7 +97,14 @@ class Filters:
         if self.collection_id is not None:
             where.append("EXISTS (SELECT 1 FROM collection_items c WHERE c.file_id = f.id AND c.collection_id = ?)")
             args.append(self.collection_id)
+        if self.keep is not None:
+            where.append("sfx_keeps(f.id)")   # `keeps` has to have been called on the connection
         return " AND ".join(where), args
+
+    def keeps(self, conn: sqlite3.Connection, ids: set[int]) -> None:
+        """Narrow this connection's searches to these sounds."""
+        self.keep = ids
+        conn.create_function("sfx_keeps", 1, ids.__contains__, deterministic=True)
 
 
 def build_match(q: str, joiner: str = " AND ") -> str | None:

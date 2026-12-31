@@ -15,7 +15,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import db
+from . import db, traits
 
 FILE_VEC = -1.0  # seg_start value marking the whole-file vector
 UNLIKE_Z, UNLIKE_OWN = 1.4, 0.5   # see VectorIndex.unlike
@@ -290,6 +290,13 @@ class VectorIndex:
         self.segs = np.zeros((0, 1), dtype=np.float32)
         self.checked = 0.0
         self.progress = (0, 0)                        # vectors read so far and in all, while loading
+        self.traits = traits.Traits()                 # what is in a sound and where it was heard from (traits.py)
+        self.centre: np.ndarray | None = None         # the mean of all sounds: what they have in common
+        self.reads = np.zeros((0, 0), dtype=np.float32)   # each sound's reading per trait, in the order of `ids`
+        self.highest = np.zeros((0, 0), dtype=np.float32) # the same, of the 10-second stretch where it is highest
+        self.said: dict[int, set[str]] = {}           # the sides a sound's name takes outright ("distant", "interior")
+        self.trait_lock = threading.Lock()
+        self.traits_stamp = None                      # the `stamp` these were read at
 
     def refresh(self, conn: sqlite3.Connection, force: bool = False) -> None:
         if not force and time.time() - self.checked < 5:
@@ -331,10 +338,72 @@ class VectorIndex:
             self.seg_row = np.array([row_of[sfile[i]] for i in keep], dtype=np.int64)
             self.seg_start = np.array([sstart[i] for i in keep], dtype=np.float32)
             self.segs = np.stack([svecs[i] for i in keep]) if keep else np.zeros((0, dim), dtype=np.float32)
+            self.centre = self.files.mean(axis=0) if len(ids) else None
             self.model, self.stamp = model, stamp
         finally:
             self.progress = (0, 0)
             self.lock.release()
+
+    def read_traits(self, conn: sqlite3.Connection) -> None:
+        """Read every sound's traits off its vectors, unless that is done. Takes a second or two for a large library,
+        so it is not part of `refresh`, which search by meaning waits for."""
+        with self.trait_lock:
+            if self.traits_stamp != self.stamp:
+                stamp = self.stamp
+                self._read_traits(conn, self.model)
+                self.traits_stamp = stamp
+
+    def _read_traits(self, conn: sqlite3.Connection, model: str | None) -> None:
+        if not len(self.ids) or self.traits.model != model:   # learned for another matching model
+            self.reads = self.highest = np.zeros((0, 0), dtype=np.float32)
+            return
+        reads = self.traits.read(self.files)
+        measured = {r[0]: r[1:] for r in conn.execute(f"SELECT file_id, {', '.join(traits.FIGURES)} FROM features")}
+        none = (None,) * len(traits.FIGURES)
+        reads[:, self.traits.col("far")] += self.traits.lean(traits.figures([measured.get(int(i), none) for i in self.ids]))
+        highest = reads.copy()
+        if len(self.segs):
+            np.maximum.at(highest, self.seg_row, self.traits.read(self.segs))
+        rows = conn.execute("SELECT f.id, f.name, m.fx_name FROM files f LEFT JOIN metadata m ON m.file_id = f.id").fetchall()
+        said = {rows[k][0]: sides for k, sides in traits.said_by([f"{r[1]} {r[2] or ''}" for r in rows]).items()}
+        self.reads, self.highest, self.said = reads, highest, said
+
+    def having(self, trait: str) -> set[int]:
+        """Ids of the sounds that read as having this in them, in the recording as a whole or any stretch of it."""
+        if len(self.highest) != len(self.ids) or not len(self.ids):
+            return set()
+        return set(self.ids[self.highest[:, self.traits.col(trait)] > self.traits.cut[trait]].tolist())
+
+    def side(self, trait: str, first: bool) -> set[int]:
+        """Ids of the sounds on one side of a pair (traits.SIDES): by their name where it says so, else by the reading."""
+        want, other = traits.SIDES[trait] if first else traits.SIDES[trait][::-1]
+        named = {i for i, s in self.said.items() if want in s and other not in s}
+        if len(self.reads) != len(self.ids) or not len(self.ids):
+            return named
+        reads = self.reads[:, self.traits.col(trait)]
+        near = set(self.ids[(reads >= self.traits.cut[trait]) if first else (reads <= self.traits.low[trait])].tolist())
+        return named | {i for i in near if not (other in self.said.get(i, ()) and want not in self.said.get(i, ()))}
+
+    def reading(self, file_ids: list[int]) -> dict[int, tuple[list[str], list[str]]]:
+        """For each of these sounds: which side of each pair (traits.SIDES) it is on, those it is on neither side of
+        left out, and what is in it (traits.HAS). What its name says counts before what was read."""
+        if len(self.reads) != len(self.ids) or not len(self.ids) or not file_ids:
+            return {}
+        out, t = {}, self.traits
+        want = np.asarray(file_ids, dtype=np.int64)
+        at = np.minimum(np.searchsorted(self.ids, want), len(self.ids) - 1)
+        for i, k in zip(file_ids, at):
+            if self.ids[k] != i:
+                continue
+            sides, said = [], self.said.get(i, ())
+            for trait, (yes, no) in traits.SIDES.items():
+                r = self.reads[k, t.col(trait)]
+                if (yes in said) != (no in said):
+                    sides.append(yes if yes in said else no)
+                elif r >= t.cut[trait] or r <= t.low[trait]:
+                    sides.append(yes if r >= t.cut[trait] else no)
+            out[i] = (sides, [n for n in traits.HAS if self.highest[k, t.col(n)] > t.cut[n]])
+        return out
 
     @property
     def loading(self) -> bool:
@@ -354,6 +423,46 @@ class VectorIndex:
         want = np.asarray(file_ids, dtype=np.int64)
         at = np.minimum(np.searchsorted(self.ids, want), len(self.ids) - 1)
         return {int(i): self.files[k] for i, k in zip(want, at) if self.ids[k] == i}
+
+    def stretches(self, starts: dict[int, float | None]) -> dict[int, np.ndarray]:
+        """The vector of each of these sounds or, where a start is given, of the 10-second window that starts there."""
+        out = self.vectors(list(starts))
+        for i, start in starts.items():
+            if start is not None and i in out:
+                row = int(np.searchsorted(self.ids, i))
+                a, b = np.searchsorted(self.seg_row, [row, row + 1])
+                if b > a:
+                    k = a + int(np.argmin(np.abs(self.seg_start[a:b] - start)))
+                    if abs(float(self.seg_start[k]) - start) < 1.0:
+                        out[i] = self.segs[k]
+        return out
+
+    def sweep(self, descriptions: list[np.ndarray], allowed: np.ndarray | None = None, k: int = 300,
+              plus: np.ndarray | None = None) -> list[tuple[int, float, float | None]]:
+        """The sounds that fit any of several descriptions of one sound best: [(file_id, score, best window or None)].
+
+        Each description's scores are counted in standard deviations from the library's mean, so one that scores
+        high across the board does not drown the others; a sound's score is half its best and half its average
+        over them. (Taking the best alone, the average alone, the mean of the descriptions or a fusion of ranks did
+        no better on eight sounds, judged by names: 41 to 45 right in the first 200.) `plus`, in the order of
+        `ids`, is added to the scores."""
+        if not len(self.ids) or not descriptions:
+            return []
+        each, where = [], []
+        for q in descriptions:
+            s, at = self.best(q)
+            each.append((s - s.mean()) / (s.std() + 1e-9)); where.append(at)
+        each = np.stack(each)
+        scores = 0.5 * each.max(axis=0) + 0.5 * each.mean(axis=0)
+        if plus is not None:
+            scores = scores + plus
+        if allowed is not None:
+            scores = np.where(np.isin(self.ids, allowed), scores, -np.inf)
+        best = np.stack(where)[each.argmax(axis=0), np.arange(len(scores))]
+        k = min(k, len(scores))
+        top = np.argpartition(-scores, k - 1)[:k]
+        top = top[np.argsort(-scores[top])]
+        return [(int(self.ids[i]), float(scores[i]), float(best[i]) if best[i] >= 0 else None) for i in top if np.isfinite(scores[i])]
 
     def best(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Per sound, in the order of `ids`: how well its best 10-second window matches a query vector, and
@@ -532,6 +641,20 @@ class QueryModel:
             if not windows:
                 raise ValueError("empty selection")
             return clap.file_vectors(self.model, windows)[0]
+
+    def windows(self, path: str, starts: list[float], stale=lambda: False) -> np.ndarray | None:
+        """The vectors of the 10-second windows of a file that begin at `starts`; None when `stale()` says, between
+        two of them, that they are no longer wanted."""
+        from . import clap
+
+        out = []
+        for start in starts:
+            if stale():
+                return None
+            got = clap.load_windows(path, start, start + clap.WINDOW)
+            with self._lock:
+                out.append(self.model.embed_audio([w for _, w in got[:1]])[0] if got else np.zeros(512, dtype=np.float32))
+        return np.stack(out)
 
     def parts(self, path: str, spans: list[tuple[float, float]]) -> np.ndarray:
         """One vector per (start, end) stretch of a file, in seconds: each stretch heard on its own, the way a

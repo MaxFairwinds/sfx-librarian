@@ -3,7 +3,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import { initChat } from "./chat";
 import { initSuggest } from "./suggest";
-import { api, type Collection, type Facets, type Library, type Row, type SearchResult } from "./api";
+import { api, type Collection, type Facets, type Group, type Library, type Row, type SearchResult, type Timeline } from "./api";
+import { initLayers } from "./layers";
+import { HAS_LABEL, initTraits, type Trait } from "./traits";
 import { Waveform } from "./waveform";
 import { addKey, baseName, fileManager, isLinux, isMac, isWindows } from "./platform";
 
@@ -45,7 +47,17 @@ let searchSeq = 0;
 let loadingMore = false;
 const dragPaths = new Map<number, string>();
 // When set, the list shows sounds similar to a sound, or the assistant's picks, not the text query.
-let similar: { label: string; run: () => Promise<SearchResult> } | null = null;
+let similar: { label: string; run: () => Promise<SearchResult>; group?: boolean } | null = null;
+// Group by sound: the list sorted into a few groups, of which one can be open. `whole` is the list they were made from.
+let grouping = false;
+let groupList: Group[] = [];
+let openGroup: number | null = null;
+let whole: Row[] = [];
+let wholeCount = "";
+const GROUPED = 500; // as many of a search's results as are grouped
+const grouped = () => (similar ? similar.group ?? grouping : grouping);
+
+const traits = initTraits($<HTMLButtonElement>("btn-sound"), $("sound-pop"), () => void runSearch());
 
 // ---------------------------------------------------------------- formatting
 function fmtTime(t: number | null): string {
@@ -77,6 +89,7 @@ function searchParams(offset: number) {
     q: els.q.value.trim() ? els.q.value : "", mode: els.mode.value, category: els.category.value, source_id: els.library.value,
     min_duration: min, max_duration: max, channels: els.channels.value,
     collection_id: collectionId, include_duplicates: collectionId !== null, limit: PAGE, offset, sort: els.sort.value,
+    ...traits.params(),
   };
 }
 
@@ -84,7 +97,7 @@ async function runSearch() {
   const seq = ++searchSeq;
   let res: SearchResult;
   try {
-    res = similar ? await similar.run() : await api.search(searchParams(0));
+    res = similar ? await similar.run() : await api.search({ ...searchParams(0), ...(grouped() && narrowed() ? { limit: GROUPED } : {}) });
   } catch (e) {
     if (seq !== searchSeq) return;
     if (similar) { toast((e as Error).message); setSimilar(null); return; }
@@ -100,6 +113,7 @@ async function runSearch() {
   renderRows();
   const n = total.toLocaleString();
   els.count.textContent = res.mode === "any" ? `${n} partial matches` : `${n} ${total === 1 ? "sound" : "sounds"}`;
+  void refreshGroups(seq);
   if (!results.length) {
     showEmpty(els.q.value.trim() || collectionId !== null || hasFilters()
       ? "No sounds match. Try fewer words or clear the filters."
@@ -109,8 +123,70 @@ async function runSearch() {
   }
 }
 
+/** Something was asked for: grouping every sound there is would say nothing. */
+const narrowed = () => !!(els.q.value.trim() || collectionId !== null || hasFilters());
+
+async function refreshGroups(seq = searchSeq) {
+  groupList = [];
+  openGroup = null;
+  whole = results;
+  wholeCount = els.count.textContent ?? "";
+  $("btn-group").classList.toggle("on", grouped());
+  renderGroups();
+  if (!grouped() || !results.length || (!similar && !narrowed())) return;
+  const starts: Record<number, number> = {};
+  for (const r of results) if (typeof r.match_start === "number") starts[r.id] = r.match_start; // 0 as well: the first part is not the whole
+  try {
+    const got = await api.groups(results.slice(0, 1000).map((r) => r.id), starts);
+    if (seq !== searchSeq || !grouped()) return;
+    whole = results;
+    groupList = got.groups;
+    renderGroups();
+  } catch (e) { if (seq === searchSeq) toast((e as Error).message); }
+}
+
+function renderGroups() {
+  const strip = $("groups");
+  strip.hidden = !grouped() || (!similar && !narrowed());
+  if (strip.hidden) return;
+  strip.innerHTML = groupList.length
+    ? `<button data-g="" class="${openGroup === null ? "on" : ""}" title="The whole list"><b>All</b><em>${whole.length.toLocaleString()}</em><kbd>0</kbd></button>` +
+      groupList.map((g, i) => `<button data-g="${i}" class="${openGroup === i ? "on" : ""}" title="${esc(g.like ? `Sounds most like: ${g.like}` : "")}"><b>${esc(g.label)}</b><em>${g.ids.length}</em>${i < 9 ? `<kbd>${i + 1}</kbd>` : ""}</button>`).join("")
+    : `<span class="hint">${whole.length < 12 ? "Too few sounds to group." : "Sorting the list by how it sounds…"}</span>`;
+  strip.querySelector(".on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+/** Show one group (its most typical sound first, and played), or the whole list again. */
+function showGroup(i: number | null) {
+  if (i !== null && !groupList[i]) return;
+  openGroup = i;
+  if (i === null) { results = whole; els.count.textContent = wholeCount; }
+  else {
+    const by = new Map(whole.map((r) => [r.id, r]));
+    results = groupList[i].ids.map((id) => by.get(id)).filter((r): r is Row => !!r);
+    els.count.textContent = `${results.length} of ${whole.length.toLocaleString()} sounds`;
+  }
+  sel = -1;
+  picked.clear();
+  els.rows.scrollTop = 0;
+  renderRows();
+  renderGroups();
+  if (i !== null) select(0);
+}
+$("groups").addEventListener("click", (e) => {
+  const g = (e.target as HTMLElement).closest<HTMLElement>("[data-g]")?.dataset.g;
+  if (g !== undefined) showGroup(g === "" ? null : +g);
+});
+function toggleGrouping() {
+  if (similar) similar.group = !grouped(); else grouping = !grouping;
+  if (!similar && !narrowed() && grouping) toast("Search for something, and its results are grouped by how they sound.");
+  if (openGroup !== null) showGroup(null);
+  if (!similar && grouping && results.length < Math.min(total, GROUPED)) void runSearch(); else void refreshGroups();
+}
+$("btn-group").addEventListener("click", toggleGrouping);
+
 async function loadMore() {
-  if (loadingMore || similar || results.length >= total) return;
+  if (openGroup !== null || groupList.length || loadingMore || similar || results.length >= total) return;
   loadingMore = true;
   const seq = searchSeq;
   try {
@@ -125,7 +201,7 @@ async function loadMore() {
 }
 
 const hasFilters = () =>
-  !!(els.category.value || els.library.value || els.duration.value || els.channels.value);
+  !!(els.category.value || els.library.value || els.duration.value || els.channels.value || traits.active());
 
 /** Show a sound's file in the file manager. On Windows the window asks Explorer itself, so it opens in front. */
 const revealRow = (r: Row): Promise<unknown> =>
@@ -247,7 +323,80 @@ function loadSound(r: Row, play: boolean) {
   els.reveal.hidden = false;
   els.waveMsg.textContent = r.error ? `This file could not be read (${r.error}).` : "";
   loadSoundMedia(r, play);
+  void lookInside(r);
 }
+
+// ---------------------------------------------------------------- what is in a long recording
+// Under the waveform: which things the matching model hears in it. Clicking one marks where it is, and lists the
+// parts without it, to play and to drag out. The choice stays for the sounds after it.
+const unwanted = new Set<Trait>();
+let timeline: Timeline | null = null;
+let insideAbort: AbortController | null = null;
+const HEARD_WHOLE = 300; // seconds: longer recordings were only sampled, so the rest is listened to when asked for
+async function lookInside(r: Row, asked = false) {
+  insideAbort?.abort();
+  insideAbort = new AbortController();
+  const signal = insideAbort.signal;
+  timeline = null;
+  renderInside();
+  const long = r.duration ?? 0;
+  if (r.error || long < 20) return;
+  if (long > HEARD_WHOLE && !asked) { $("inside").innerHTML = `<button class="ghost" data-listen title="Listen through this recording for engines, voices, birds, water, wind and insects">What is in it?</button>`; return; }
+  if (asked) $("inside").innerHTML = `<span class="hint">Listening through it…</span>`;
+  try {
+    const got = await api.timeline(r.id, signal);
+    if (current?.id !== r.id) return;
+    timeline = got;
+    renderInside();
+  } catch (e) { if (!signal.aborted && current?.id === r.id && asked) $("inside").innerHTML = `<span class="hint">${esc((e as Error).message)}</span>`; }
+}
+/** The stretches of the timeline for which `test` holds, joined up. */
+function stretches(test: (w: Timeline["windows"][number]) => boolean): [number, number][] {
+  const out: [number, number][] = [];
+  for (const w of timeline?.windows ?? []) {
+    if (!test(w)) continue;
+    const last = out[out.length - 1];
+    if (last && w.start <= last[1] + 0.05) last[1] = w.end; else out.push([w.start, w.end]);
+  }
+  return out;
+}
+const short = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
+function renderInside() {
+  const box = $("inside");
+  if (!timeline?.windows.length) { box.innerHTML = ""; wave.shade = []; return; }
+  const n = timeline.windows.length;
+  const here = timeline.present as Trait[];
+  const avoid = here.filter((t) => unwanted.has(t));
+  const chips = here.map((t) => {
+    const k = timeline!.windows.filter((w) => w.in.includes(t)).length;
+    const where = k === n ? "all through" : stretches((w) => w.in.includes(t)).slice(0, 2).map(([a, b]) => `${short(a)}–${short(b)}`).join(", ") + (stretches((w) => w.in.includes(t)).length > 2 ? "…" : "");
+    return `<button data-avoid="${t}" class="${unwanted.has(t) ? "without" : ""}" title="Click for the parts without ${HAS_LABEL[t]}">${HAS_LABEL[t]} <em>${where}</em></button>`;
+  }).join("");
+  wave.shade = avoid.length ? stretches((w) => avoid.some((t) => w.in.includes(t))) : [];
+  const clean = avoid.length ? stretches((w) => !avoid.some((t) => w.in.includes(t))).sort((a, b) => b[1] - b[0] - (a[1] - a[0])).slice(0, 4) : [];
+  box.innerHTML = `<span class="lab">In it</span>${chips || `<span class="hint">nothing it knows by name</span>`}` + (avoid.length
+    ? `<span class="lab">Without ${avoid.map((t) => HAS_LABEL[t]).join(" or ")}</span>` + (clean.map(([a, b]) =>
+      `<a class="part" draggable="true" data-a="${a}" data-b="${b}" title="Click to play this part, drag to take it out as a WAV">${short(a)}–${short(b)}</a>`).join("") || `<span class="hint">no part</span>`) : "");
+}
+$("inside").addEventListener("click", (e) => {
+  const t = (e.target as HTMLElement).closest<HTMLElement>("[data-avoid], [data-a], [data-listen]");
+  if (!t || !current) return;
+  if (t.dataset.avoid) { const k = t.dataset.avoid as Trait; if (!unwanted.delete(k)) unwanted.add(k); renderInside(); }
+  else if (t.dataset.a) { void playFrom(+t.dataset.a); stopAt = +t.dataset.b!; }
+  else void lookInside(current, true);
+});
+$("inside").addEventListener("dragstart", (e) => {
+  const t = (e.target as HTMLElement).closest<HTMLElement>("[data-a]"), r = current;
+  if (!t || !r) return;
+  e.preventDefault(); // replace the web drag with a native file drag
+  void dragOut(async () => [(await api.regionPath(r.id, +t.dataset.a!, +t.dataset.b!)).path], [r]);
+});
+$("inside").addEventListener("contextmenu", (e) => {
+  const t = (e.target as HTMLElement).closest<HTMLElement>("[data-a]"), r = current;
+  if (!t || !r) return;
+  e.preventDefault();
+  showMenu(e.clientX, e.clientY, [["Add this part to layers", () => layers.add([{ row: r, db: 0, start: +t.dataset.a!, end: +t.dataset.b! }])]]);
+});
 
 const NOTES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 /** The measured properties in a few words: "−18 dB · A2 (110 Hz) · bright · sharp attack". */
@@ -360,8 +509,11 @@ let draggingOut = false;
 // The sounds being dragged, and the collection in the sidebar they are over: let go there, they join it.
 let dragged: Row[] = [];
 let overCollection: number | null = null;
-function markDropTarget(id: number | null) {
+let overLayers = false;
+function markDropTarget(id: number | null, tray = false) {
   overCollection = id;
+  overLayers = tray;
+  $("layers").classList.toggle("drop", tray);
   for (const el of els.collections.querySelectorAll<HTMLElement>(".coll")) el.classList.toggle("drop", id !== null && el.dataset.id === String(id));
 }
 // Where the mouse last was, as the page sees it. A drag's own events say where it is in their own way: in
@@ -373,16 +525,17 @@ let dragShift: [number, number] | null = null;
 document.addEventListener("mousemove", (e) => { mouseAt = [e.clientX, e.clientY]; }, true);
 document.addEventListener("mousedown", (e) => { mouseAt = [e.clientX, e.clientY]; }, true);
 document.addEventListener("dragstart", (e) => { mouseAt = [e.clientX, e.clientY]; }, true);
-/** The collection under a point of the window, as the drag events give it. */
-function collectionAt(x: number, y: number): number | null {
+/** What a drag is over: the collection under a point of the window, as the drag events give it, or the Layers tray. */
+function targetAt(x: number, y: number): [collection: number | null, tray: boolean] {
   const k = isWindows ? devicePixelRatio : 1;
   x /= k; y /= k;
   if (!dragShift) {
     const dx = mouseAt ? x - mouseAt[0] : 0, dy = mouseAt ? y - mouseAt[1] : 0;
     dragShift = Math.abs(dx) < 80 && Math.abs(dy) < 80 ? [dx, dy] : [0, 0]; // further off than that is not the same spot
   }
-  const id = document.elementFromPoint(x - dragShift[0], y - dragShift[1])?.closest<HTMLElement>("#collections .coll")?.dataset.id;
-  return id ? +id : null;
+  const el = document.elementFromPoint(x - dragShift[0], y - dragShift[1]);
+  const id = el?.closest<HTMLElement>("#collections .coll")?.dataset.id;
+  return [id ? +id : null, !!el?.closest("#layers")];
 }
 async function dropOnCollection(id: number, rows: Row[]) {
   const name = facets.collections.find((c) => c.id === id)?.name ?? "the collection";
@@ -405,7 +558,7 @@ async function dragOut(getPaths: () => Promise<string[]>, rows: Row[]) {
     dragShift = null;
     await startDrag({ item: await getPaths(), icon: dragIcon, mode: "copy" }, (ev) => {
       // Let go over a collection: that is filing the sound, not using it.
-      const filed = overCollection !== null;
+      const filed = overCollection !== null || overLayers;
       window.setTimeout(() => { draggingOut = false; markDropTarget(null); }, 300);
       // Dropped while a project collection is open: record that the sound was used in it.
       const project = activeProject();
@@ -459,7 +612,7 @@ function setSimilar(next: typeof similar) {
 }
 
 function moreLikeThis(r: Row) {
-  setSimilar({ label: `Like: ${r.name}`, run: () => api.similar(r.id) });
+  setSimilar({ label: `Like: ${r.name}`, run: () => api.similar(r.id, traits.params()) });
 }
 
 function renderCollections() {
@@ -520,6 +673,7 @@ function openRowMenu(x: number, y: number, i: number) {
     }),
     [`Edit details…${many}`, () => openEdit()],
     ["More like this", () => moreLikeThis(r)],
+    [`Add to layers${many}`, () => layers.add(rows.map((row) => ({ row, db: 0 })))],
     [`Show in ${fileManager}`, () => void revealRow(r).catch(fail)],
     ["Copy file path", () => void navigator.clipboard.writeText(r.path).catch(fail)],
   ]);
@@ -655,12 +809,13 @@ if (inTauri) {
     if (draggingOut) {
       hint.hidden = true;
       const p = ev.payload;
-      if (p.type === "enter" || p.type === "over") markDropTarget(collectionAt(p.position.x, p.position.y));
+      if (p.type === "enter" || p.type === "over") markDropTarget(...targetAt(p.position.x, p.position.y));
       else if (p.type === "leave") markDropTarget(null);
       else if (p.type === "drop") {
-        const id = collectionAt(p.position.x, p.position.y);
-        markDropTarget(id); // kept until the drag's own end is told, so it is not also counted as used
+        const [id, tray] = targetAt(p.position.x, p.position.y);
+        markDropTarget(id, tray); // kept until the drag's own end is told, so it is not also counted as used
         if (id !== null && dragged.length) void dropOnCollection(id, dragged);
+        else if (tray && dragged.length) layers.add(dragged.map((row) => ({ row, db: 0 })));
       }
       return;
     }
@@ -682,30 +837,45 @@ const suggestions = initSuggest({
   toast,
 });
 
+// ---------------------------------------------------------------- layers, SoundCraft
+/** Something that opens a session in SoundCraft: when the app is not in the usual places, ask where it is and try again. */
+const inSoundcraft = (run: () => Promise<{ problems: string[] }>) => void (async () => {
+  toast("Opening the session in SoundCraft…");
+  const report = (r: { problems: string[] }) => { if (r.problems.length) toast(`Opened in SoundCraft; ${r.problems.length} ${r.problems.length === 1 ? "step was" : "steps were"} skipped: ${r.problems[0]}`); };
+  try {
+    report(await run());
+  } catch (e) {
+    if (!/not found/.test((e as Error).message)) throw e;
+    toast("SoundCraft was not found. Choose where it is.");
+    const { path } = await api.pickFile("app");
+    if (!path) return;
+    await api.soundcraftChoose(path);
+    report(await run());
+  }
+})().catch((e) => toast(e.message));
+
+const layers = initLayers($("layers"), {
+  toast,
+  drag: (paths, rows) => void dragOut(paths, rows),
+  path: (r) => dragPathFor(r),
+  soundcraft: inSoundcraft,
+  solo: (r, start, end) => { loadSound(r, start === undefined); if (start !== undefined) { void playFrom(start); stopAt = end ?? null; } },
+});
+
 // ---------------------------------------------------------------- assistant
 const chat = initChat({
   selected: () => targets().map((r) => r.id),
-  show: (ids, title, starts) => setSimilar({ label: title, run: async () => {
+  layers: (given) => void api.files(given.map((l) => l.id)).then((res) => {
+    const rows = new Map(res.results.map((r) => [r.id, r]));
+    layers.replace(given.filter((l) => rows.has(l.id)).map((l) => ({ row: rows.get(l.id)!, db: l.db, start: l.start, end: l.end })));
+  }).catch((e) => toast((e as Error).message)),
+  show: (ids, title, starts, group) => setSimilar({ label: title, group, run: async () => {
     const res = await api.files(ids);
     // The assistant pointed at one part of some of these files: they play from there.
     if (starts) for (const r of res.results) if (starts[r.id] !== undefined) r.match_start = starts[r.id];
     return res;
   } }),
-  soundcraft: (folder) => void (async () => {
-    toast("Opening the session in SoundCraft…");
-    const report = (r: { problems: string[] }) => { if (r.problems.length) toast(`Opened in SoundCraft; ${r.problems.length} ${r.problems.length === 1 ? "step was" : "steps were"} skipped: ${r.problems[0]}`); };
-    try {
-      report(await api.soundcraftOpen(folder));
-    } catch (e) {
-      if (!/not found/.test((e as Error).message)) throw e;
-      // SoundCraft is not in the usual places: ask where it is, remember that, and carry on.
-      toast("SoundCraft was not found. Choose where it is.");
-      const { path } = await api.pickFile("app");
-      if (!path) return;
-      await api.soundcraftChoose(path);
-      report(await api.soundcraftOpen(folder));
-    }
-  })().catch((e) => toast(e.message)),
+  soundcraft: (folder) => inSoundcraft(() => api.soundcraftOpen(folder)),
   play: (id, at, end) => {
     // One part of the file (a hit the assistant pointed at): from `at`, and no further than `end`.
     const part = () => { if (at !== undefined) { void playFrom(at); stopAt = end !== undefined && end > at ? end : null; } };
@@ -919,7 +1089,10 @@ document.addEventListener("keydown", (e) => {
   }
   const k = e.key.toLowerCase();
   if (e.key === "/") { e.preventDefault(); els.q.focus(); els.q.select(); }
-  else if (e.key === " ") { e.preventDefault(); togglePlay(); }
+  else if (e.key === " ") { e.preventDefault(); if (e.shiftKey) layers.toggle(); else togglePlay(); }
+  else if (/^[0-9]$/.test(e.key) && groupList.length) showGroup(e.key === "0" ? null : +e.key - 1);
+  else if (k === "g") toggleGrouping();
+  else if (k === "t") { if (sel >= 0) layers.add(targets().map((row) => ({ row, db: 0 }))); }
   else if (e.key === "Enter") { if (sel >= 0) { e.preventDefault(); void playFrom(0); } }
   else if (k === "f") void toggleFav(sel);
   else if (k === "x") void toggleNo(sel);
@@ -984,6 +1157,7 @@ async function start() {
   els.q.value = new URLSearchParams(location.search).get("q") ?? ""; // lets a link or script open the app on a query
   // The list and the filter menus are asked for together: neither waits for the other.
   await Promise.all([runSearch(), refreshFacets()]);
+  void layers.restore();
   els.q.focus();
   setInterval(pollStatus, 2000);
 }
