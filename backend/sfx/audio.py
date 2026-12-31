@@ -343,6 +343,53 @@ def export_region(file_id: int, path: str, start: float, end: float, sample_rate
     return out
 
 
+MIX_MOST = 1200.0   # seconds
+
+
+BED = 10.0   # seconds from which a layer counts as a bed, which goes on, and not as a hit, which happens
+
+
+def mix(layers: list[dict], sample_rate: int = 48000) -> str:
+    """Sounds played together ({"path", "db", "start", "end"}: the part of a file, or all of it) as one stereo WAV,
+    as long as the longest. Shorter ones repeat if they are beds (BED seconds or more) and play once from the start
+    if they are hits, the way they do when auditioned together (app/src/layers.ts)."""
+    import hashlib
+
+    key = hashlib.sha1(repr([BED] + [(x["path"], round(x["db"], 2), x.get("start"), x.get("end")) for x in layers]).encode()).hexdigest()[:10]
+    out = str(config.CACHE / "mixes" / f"Layers {key}.wav")
+    if os.path.exists(out):
+        os.utime(out)
+        return out
+    parts = []
+    for x in layers:
+        with sf.SoundFile(x["path"]) as f:
+            sr = f.samplerate
+            a = max(0, min(f.frames, int(round((x.get("start") or 0.0) * sr))))
+            b = f.frames if x.get("end") is None else max(a, min(f.frames, int(round(x["end"] * sr))))
+            f.seek(a)
+            data = f.read(min(b - a, int(MIX_MOST * sr)), dtype="float32", always_2d=True)
+        if len(data) < 2:
+            continue
+        data = np.repeat(data, 2, axis=1) if data.shape[1] == 1 else data[:, :2]
+        if sr != sample_rate:
+            import soxr
+
+            data = soxr.resample(data, sr, sample_rate, quality="VHQ")
+        parts.append(data * 10 ** (x["db"] / 20))
+    if not parts:
+        raise ValueError("There is nothing to mix.")
+    total = np.zeros((max(len(p) for p in parts), 2), dtype=np.float32)
+    for p in parts:
+        for at in range(0, len(total) if len(p) >= BED * sample_rate else 1, len(p)):
+            n = min(len(p), len(total) - at)
+            total[at:at + n] += p[:n]
+    peak = float(np.abs(total).max())
+    if peak > 0.99:   # several sounds at once can go over full scale: the whole mix comes down, its balance stays
+        total *= 0.99 / peak
+    _write(out, total, sample_rate, "PCM_24")
+    return out
+
+
 def readable(path: str) -> str:
     """A path libsndfile can read: the file itself, or a WAV copy of its sound made with ffmpeg (for video files
     and formats such as m4a). The copy lives in the cache and is reused."""

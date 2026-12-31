@@ -7,7 +7,9 @@ export interface ChatHooks {
   /** Open a spotted video's session (the name of its spotting folder) in SoundCraft. */
   soundcraft: (folder: string) => void;
   /** Put these sounds in the main list. `starts` says, per sound id, where in the file the part the assistant means begins. */
-  show: (ids: number[], title: string, starts?: Record<string, number>) => void;
+  show: (ids: number[], title: string, starts?: Record<string, number>, grouped?: boolean) => void;
+  /** Put sounds in the Layers tray, each at its level, in place of what is there. */
+  layers: (layers: { id: number; db: number; start?: number; end?: number }[]) => void;
   /** Play a sound the assistant mentioned: from `at` seconds in, and no further than `end`, when it pointed at one part of the file. */
   play: (id: number, at?: number, end?: number) => void;
   /** Drag a sound the assistant mentioned out of the app: its file, or just the part from `at` to `end`. */
@@ -17,13 +19,14 @@ export interface ChatHooks {
 }
 
 /** A list of sounds the assistant showed; with `soundcraft`, a spotted video (its folder) to open in SoundCraft instead. */
-interface Picks { ids: number[]; title: string; soundcraft?: string; starts?: Record<string, number> }
+interface Picks { ids: number[]; title: string; soundcraft?: string; starts?: Record<string, number>; grouped?: boolean }
 interface Saved { role: "user" | "claude"; text: string; picks: Picks[]; error: string | null }
 interface ChatInfo { id: number; title: string; updated: number; hit?: string }
 
 type ChatEvent =
   | { type: "chat"; id: number } | { type: "text"; text: string } | { type: "tool"; label: string }
-  | { type: "show"; ids: number[]; title: string; soundcraft?: string; starts?: Record<string, number> }
+  | { type: "show"; ids: number[]; title: string; soundcraft?: string; starts?: Record<string, number>; grouped?: boolean }
+  | { type: "layers"; layers: { id: number; db: number; start?: number; end?: number }[] }
   | { type: "refresh" } | { type: "done" } | { type: "error"; message: string };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -181,10 +184,11 @@ export function initChat(hooks: ChatHooks) {
       else if (ev.type === "text") { text += ev.text; body.innerHTML = rich(text); status.textContent = ""; }
       else if (ev.type === "tool") status.textContent = `${ev.label}…`;
       else if (ev.type === "show") {
-        shown.push({ ids: ev.ids, title: ev.title, soundcraft: ev.soundcraft, starts: ev.starts });
+        shown.push({ ids: ev.ids, title: ev.title, soundcraft: ev.soundcraft, starts: ev.starts, grouped: ev.grouped });
         reply.insertBefore(chip(shown[shown.length - 1]), status);
-        if (!ev.soundcraft) hooks.show(ev.ids, ev.title, ev.starts);
-      } else if (ev.type === "refresh") hooks.refresh();
+        if (!ev.soundcraft) hooks.show(ev.ids, ev.title, ev.starts, ev.grouped);
+      } else if (ev.type === "layers") hooks.layers(ev.layers);
+      else if (ev.type === "refresh") hooks.refresh();
       else if (ev.type === "error") { fail(ev.message); void checkAccount(); }
       if (pinned) log.scrollTop = log.scrollHeight;
     };
@@ -276,7 +280,7 @@ export function initChat(hooks: ChatHooks) {
     const t = e.target as HTMLElement;
     const num = (v?: string) => (v === undefined ? undefined : +v);
     if (t.dataset.play) hooks.play(+t.dataset.play, num(t.dataset.at), num(t.dataset.end));
-    else if (t.dataset.list) { const l = lists[+t.dataset.list]; if (l.soundcraft) hooks.soundcraft(l.soundcraft); else hooks.show(l.ids, l.title, l.starts); }
+    else if (t.dataset.list) { const l = lists[+t.dataset.list]; if (l.soundcraft) hooks.soundcraft(l.soundcraft); else hooks.show(l.ids, l.title, l.starts, l.grouped); }
   });
   // A sound named in the chat drags out like a row of the list, whatever the list shows by now.
   log.addEventListener("dragstart", (e) => {

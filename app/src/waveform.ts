@@ -3,6 +3,8 @@ export class Waveform {
   peaks: number[] = [];
   duration = 0;
   time = 0;
+  /** Stretches (from, to, in seconds) marked as having something unwanted in them. */
+  shade: [number, number][] = [];
   onSeek: (t: number) => void = () => {};
   private ctx: CanvasRenderingContext2D;
   private drawn: unknown[] = [];
@@ -19,7 +21,7 @@ export class Waveform {
   }
 
   set(peaks: number[], duration: number) {
-    this.peaks = peaks; this.duration = duration; this.time = 0;
+    this.peaks = peaks; this.duration = duration; this.time = 0; this.shade = [];
     this.draw();
   }
 
@@ -29,7 +31,7 @@ export class Waveform {
     const w = canvas.clientWidth, h = canvas.clientHeight;
     if (!w || !h) return;
     // Asked for on every frame: nothing is painted again unless what it shows has changed.
-    const now = [this.peaks, this.duration, this.time, w, h, dpr];
+    const now = [this.peaks, this.duration, this.time, this.shade, w, h, dpr];
     if (now.every((v, i) => v === this.drawn[i])) return;
     this.drawn = now;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
@@ -39,6 +41,10 @@ export class Waveform {
     ctx.clearRect(0, 0, w, h);
     const css = getComputedStyle(canvas);
     const colWave = css.getPropertyValue("--wave").trim(), colPlayed = css.getPropertyValue("--accent").trim();
+    if (this.duration) {
+      ctx.fillStyle = css.getPropertyValue("--shade").trim();
+      for (const [a, b] of this.shade) ctx.fillRect(a / this.duration * w, 0, (b - a) / this.duration * w, h);
+    }
     const mid = h / 2;
     const n = this.peaks.length;
     if (n) {

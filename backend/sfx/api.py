@@ -5,16 +5,18 @@ import functools
 import os
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from typing import Annotated
 
+import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import assistant, audio, config, curate, db, desktop, features, hear, ingest, suggest, vectors
+from . import assistant, audio, config, curate, db, desktop, features, groups, hear, ingest, suggest, traits, vectors
 from . import search as searchmod
 
 app = FastAPI(title="SFX Librarian", docs_url="/api-docs")
@@ -60,6 +62,7 @@ def _warm():
         with conn() as c:
             qmodel.ensure(vectors.active_model(c))   # the model loads while the vectors are read
             _semantic(c)
+            vindex.read_traits(c)
     except Exception:
         pass  # the first search tries again and reports what is wrong
     try:
@@ -126,6 +129,50 @@ def _filters(category, source_id, min_duration, max_duration, channels, sample_r
                              collection_id, include_duplicates, sort or None, pitched, min_pitch, max_pitch)
 
 
+# What names and descriptions say is in a sound, kept for a minute: reading it off the text index takes a second
+# or two from a cold disk, and a filter that stays on is asked for with every key pressed.
+_named: dict[str, tuple[float, set[int]]] = {}
+
+
+def _named_with(c, trait: str) -> set[int]:
+    seen = _named.get(trait)
+    if not seen or time.monotonic() - seen[0] > 60:
+        seen = _named[trait] = (time.monotonic(), traits.named(c, trait))
+    return seen[1]
+
+
+def _by_traits(c, f: searchmod.Filters, has=None, without=None, distance: str | None = None, room: str | None = None,
+               place: str | None = None) -> None:
+    """Narrow `f` to sounds with, and without, these things in them, and on these sides (traits.py). Names and
+    descriptions decide where they say it, the matching model's reading where they do not."""
+    has, without = list(has or []), list(without or [])
+    for t in has + without:
+        if t not in traits.HAS:
+            raise HTTPException(400, f"has and without take: {', '.join(traits.HAS)}")
+    sides = []
+    for asked, trait in ((distance, "far"), (room, "wet"), (place, "indoor")):
+        if asked:
+            if asked not in traits.SIDES[trait]:
+                raise HTTPException(400, f"{asked!r} should be one of: {', '.join(traits.SIDES[trait])}")
+            sides.append((trait, asked == traits.SIDES[trait][0]))
+    if not (has or without or sides):
+        return
+    vindex.refresh(c)
+    vindex.read_traits(c)
+    keep = None
+    for t in has:
+        got = _named_with(c, t) | vindex.having(t)
+        keep = got if keep is None else keep & got
+    for trait, first in sides:
+        got = vindex.side(trait, first)
+        keep = got if keep is None else keep & got
+    if keep is None:
+        keep = {r[0] for r in c.execute("SELECT id FROM files WHERE missing = 0")}
+    for t in without:
+        keep = keep - _named_with(c, t) - vindex.having(t)
+    f.keeps(c, keep)
+
+
 @app.get("/search")
 @_lists
 def search(q: str = "", mode: str = "auto", category: str | None = None, source_id: int | None = None,
@@ -134,8 +181,13 @@ def search(q: str = "", mode: str = "auto", category: str | None = None, source_
            include_duplicates: bool = False, limit: int = 100, offset: int = 0, meaning: str | None = None,
            sort: str | None = None, pitched: bool | None = None, min_pitch: float | None = None,
            max_pitch: float | None = None, avoid: Annotated[list[str] | None, Query()] = None,
-           like: Annotated[list[int] | None, Query()] = None, unlike: Annotated[list[int] | None, Query()] = None):
-    """sort: order by a measured property instead of relevance (loudest, quietest, brightest, darkest, highest,
+           like: Annotated[list[int] | None, Query()] = None, unlike: Annotated[list[int] | None, Query()] = None,
+           has: Annotated[list[str] | None, Query()] = None, without: Annotated[list[str] | None, Query()] = None,
+           distance: str | None = None, room: str | None = None, place: str | None = None):
+    """has, without: only sounds with, and with none of, these in them, repeatable: engine, voices, birds, water, wind,
+    insects. distance: distant or close; room: dry or reverberant; place: indoors or outdoors. (traits.py says how
+    far to trust these.)
+    sort: order by a measured property instead of relevance (loudest, quietest, brightest, darkest, highest,
     lowest, sharpest, softest, longest, shortest). pitched / min_pitch / max_pitch (Hz) filter on pitch.
     mode: auto (keywords + meaning when embeddings exist), keyword, or semantic (meaning only).
     meaning: optional sentence describing the sound; matched by CLAP in place of q, which then only supplies
@@ -151,6 +203,7 @@ def search(q: str = "", mode: str = "auto", category: str | None = None, source_
                  collection_id, include_duplicates, sort, pitched, min_pitch, max_pitch)
     limit, offset = max(1, min(limit, 1000)), max(0, offset)
     with conn() as c:
+        _by_traits(c, f, has, without, distance, room, place)
         described = (meaning or "").strip() or q.strip()
         last = _avoided(c, avoid, described)
         turned_down = assistant.turned_down()
@@ -210,15 +263,116 @@ def _avoided(c, avoid: list[str] | None, described: str) -> searchmod.Last | Non
     return searchmod.Last(c, ids)
 
 
+class Sweep(BaseModel):
+    sounds: list[str]                   # one sound, described in several ways: what makes it, and other things that sound so
+    words: list[str] = []               # words that count for a sound when its name or description has them
+    has: list[str] = []                 # as in /search
+    without: list[str] = []
+    distance: str | None = None
+    room: str | None = None
+    place: str | None = None
+    avoid: list[str] = []
+    like: list[int] = []
+    unlike: list[int] = []
+    min_duration: float | None = None
+    max_duration: float | None = None
+    channels: int | None = None
+    category: str | None = None
+    source_id: int | None = None
+    collection_id: int | None = None
+    limit: int = 300
+
+
+WORD_BONUS, AVOID_LOSS = 0.75, 1.5   # in standard deviations of a description's scores
+SWEEP_DEPTH = 2.2                    # how far below the best few a sound may score and still be listed
+
+
+@app.post("/sweep")
+def sweep(r: Sweep):
+    """Search by sound: the whole library held against several descriptions of one sound, the sounds that fit any of
+    them best, and those in groups by how they sound (groups.py). Names count for little and are never required."""
+    said = [" ".join(s.split())[:300] for s in r.sounds if s.strip()][:10]
+    if not said:
+        raise HTTPException(400, "Describe the sound at least once.")
+    f = _filters(r.category, r.source_id, r.min_duration, r.max_duration, r.channels, None, r.collection_id, False)
+    limit = max(1, min(r.limit, 1000))
+    with conn() as c:
+        if not _semantic(c):
+            raise HTTPException(409, "The sound-matching model is still loading; try again in a moment."
+                                if qmodel.loading or vindex.loading else "Sound matching has not been built yet. Build it in the Libraries dialog.")
+        _by_traits(c, f, r.has, r.without, r.distance, r.room, r.place)
+        vecs = [qmodel.text(s) for s in said]
+        plus = np.zeros(len(vindex.ids), dtype=np.float32)
+        words = set()
+        for w in r.words[:12]:
+            words.update(searchmod.named(c, w))
+        if words:
+            plus[np.isin(vindex.ids, list(words))] += WORD_BONUS
+        avoid = [" ".join(a.split())[:200] for a in r.avoid if a.strip()][:8]
+        if avoid:
+            out = set(vindex.unlike([qmodel.text(f"the sound of {a}") for a in avoid], vecs[0]).tolist())
+            for a in avoid:
+                out.update(searchmod.named(c, a))
+            plus[np.isin(vindex.ids, list(out))] -= AVOID_LOSS
+        allowed = searchmod.allowed_ids(c, f)
+        hits = vindex.sweep(vecs, allowed, limit * 2 if r.like or r.unlike else limit, plus)
+        if hits:   # nothing far below the best: a rare sound gives a short list, not a padded one
+            floor = float(np.mean([h[1] for h in hits[:5]])) - SWEEP_DEPTH
+            hits = [h for h in hits if h[1] >= floor]
+        gone = set(r.unlike)
+        lean = vindex.by_example([h[0] for h in hits], r.like, r.unlike)
+        if lean:
+            hits.sort(key=lambda h: lean[h[0]][0])
+        hits = [h for h in hits if h[0] not in gone][:limit]
+        found = searchmod.rows_by_id(c, [h[0] for h in hits])
+    rows, no = [], assistant.turned_down()
+    for i, score, start in hits:
+        if i in found:
+            found[i].update(similarity=round(score, 3), match_start=start)
+            if i in no:
+                found[i]["no"] = 1
+            rows.append(found[i])
+    return {"total": len(rows), "mode": "similar", "searched": len(allowed), "results": rows,
+            "groups": _groups(rows)}
+
+
+def _groups(rows: list[dict]) -> list[dict]:
+    if not len(vindex) or len(vindex.files) != len(vindex.ids):
+        return []
+    vecs = vindex.stretches({r["id"]: r.get("match_start") for r in rows})
+    return groups.group(rows, vecs, vindex.centre, qmodel.kinds if qmodel.model is not None else None)
+
+
+class Grouping(BaseModel):
+    ids: list[int]
+    starts: dict[int, float] = {}   # where in a long file the part that matched begins: it is grouped by that part
+
+
+@app.post("/groups")
+def grouped(r: Grouping):
+    """A list of sounds (best first) in a few groups by how they sound: {"groups": [{"label", "like", "ids"}]}. Empty
+    for a list too short to group, or while sound matching is not ready. The same list always gives the same groups."""
+    with conn() as c:
+        vindex.refresh(c)
+        found = searchmod.rows_by_id(c, r.ids[:1000])
+    rows = [found[i] for i in dict.fromkeys(r.ids[:1000]) if i in found]
+    for row in rows:
+        row["match_start"] = r.starts.get(row["id"])
+    return {"groups": _groups(rows)}
+
+
 @app.get("/similar")
 def similar(file_id: int, category: str | None = None, source_id: int | None = None,
             min_duration: float | None = None, max_duration: float | None = None, channels: int | None = None,
-            sample_rate: int | None = None, limit: int = 100):
-    """Sounds that sound like this one (CLAP audio-to-audio)."""
+            sample_rate: int | None = None, limit: int = 100,
+            has: Annotated[list[str] | None, Query()] = None, without: Annotated[list[str] | None, Query()] = None,
+            distance: str | None = None, room: str | None = None, place: str | None = None):
+    """Sounds that sound like this one (CLAP audio-to-audio); has, without, distance, room and place as in /search."""
     f = _filters(category, source_id, min_duration, max_duration, channels, sample_rate, None, False)
     with conn() as c:
         _file(c, file_id)
         vindex.refresh(c, force=True)
+        _by_traits(c, f, has, without, distance, room, place)
         qvec = vindex.vector(file_id)
         if qvec is None:
             raise HTTPException(409, "This sound is not in sound matching yet. Click Build sound matching in the Libraries dialog to add it.")
@@ -417,6 +571,61 @@ def file_peaks(file_id: int, n: int = 2000, ahead: bool = False):
             raise HTTPException(415, f"cannot decode: {e}")
 
 
+# What is in a long recording, stretch by stretch. Recordings of up to five minutes were heard whole when sound
+# matching was built; of longer ones only 30 samples were, and the rest is listened to when this asks for it.
+_timelines: OrderedDict[int, dict] = OrderedDict()
+_timeline_turn = 0
+TIMELINE_MOST = 1800.0
+WINDOW = 10.0   # clap.WINDOW, without importing the model's packages for it
+
+
+@app.get("/file/{file_id}/timeline")
+def file_timeline(file_id: int):
+    """{"windows": [{"start", "end", "in": [traits present]}], "present": [traits, most of the time first]}: which of
+    traits.HAS each 10 seconds of a recording has in it. Empty for a recording under 20 seconds."""
+    global _timeline_turn
+    _timeline_turn += 1
+    turn = _timeline_turn
+    if file_id in _timelines:
+        _timelines.move_to_end(file_id)
+        return _timelines[file_id]
+    with conn() as c:
+        row = _file(c, file_id)
+        vindex.refresh(c)
+        model = vectors.active_model(c)
+        duration = min(float(row["duration"] or 0), TIMELINE_MOST)
+        if duration < 2 * WINDOW or vindex.traits.model != model:
+            return {"windows": [], "present": []}
+        have = [(r[0], np.frombuffer(r[1], dtype=np.float32)) for r in c.execute(
+            "SELECT seg_start, vec FROM embeddings WHERE file_id = ? AND model = ? AND seg_start >= 0 ORDER BY seg_start", (file_id, model))]
+        path = _on_disk(row)
+        ready = _hears(c)
+    step = WINDOW
+    starts = [i * step for i in range(max(1, int(duration // step) + (1 if duration % step >= 2 else 0)))]
+    known = {round(s / step): v for s, v in have if abs(s - round(s / step) * step) < 0.05}
+    missing = [i for i in range(len(starts)) if i not in known]
+    if missing:
+        if not ready:
+            raise HTTPException(409, "The sound-matching model is still loading; try again in a moment.")
+        try:
+            got = qmodel.windows(path, [starts[i] for i in missing], lambda: turn != _timeline_turn)
+        except Exception as e:
+            raise HTTPException(415, f"cannot read: {str(e)[:200]}")
+        if got is None:
+            raise HTTPException(409, "another sound was asked for")
+        known.update(zip(missing, got))
+    t = vindex.traits
+    reads = t.read(np.stack([known[i] for i in range(len(starts))]))
+    windows = [{"start": s, "end": min(s + step, duration) if i + 1 < len(starts) else duration,
+                "in": [n for n in traits.HAS if reads[i, t.col(n)] > t.cut[n]]} for i, s in enumerate(starts)]
+    count = {n: sum(n in w["in"] for w in windows) for n in traits.HAS}
+    out = {"windows": windows, "present": sorted((n for n, k in count.items() if k), key=lambda n: -count[n])}
+    _timelines[file_id] = out
+    if len(_timelines) > 200:
+        _timelines.popitem(last=False)
+    return out
+
+
 @app.get("/file/{file_id}/drag")
 def file_drag(file_id: int):
     """Path of a Logic-ready copy of the whole file (the original when it is already WAV/AIFF)."""
@@ -540,6 +749,54 @@ def export_region(r: Region):
         return {"path": audio.export_region(r.file_id, path, r.start, r.end)}
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+class Layer(BaseModel):
+    file_id: int
+    db: float = 0.0
+    start: float | None = None      # just this part of the file
+    end: float | None = None
+
+
+class Layers(BaseModel):
+    layers: list[Layer]
+
+
+def _layer_files(r: Layers) -> list[dict]:
+    if not r.layers:
+        raise HTTPException(400, "There are no layers.")
+    with conn() as c:
+        rows = [_file(c, x.file_id) for x in r.layers[:16]]
+        return [{"file_id": x.file_id, "path": _on_disk(row), "name": row["name"], "db": max(-60.0, min(x.db, 12.0)),
+                 "start": x.start, "end": x.end} for x, row in zip(r.layers, rows)]
+
+
+@app.post("/layers/export")
+def layers_export(r: Layers):
+    """The layers played together, as one 48 kHz / 24-bit stereo WAV as long as the longest of them: {"path"}."""
+    try:
+        return {"path": audio.mix(_layer_files(r))}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/layers/soundcraft")
+def layers_soundcraft(r: Layers):
+    """The layers as a new SoundCraft session, a track each at its level, opened in the app. 404 when SoundCraft is not found."""
+    from . import soundcraft
+    files = _layer_files(r)
+    with conn() as c:
+        program = _soundcraft_app(c)
+    if not program:
+        raise HTTPException(404, "SoundCraft was not found on this computer.")
+    for x in files:
+        if x["start"] is not None and x["end"] is not None:
+            x["path"] = audio.export_region(x["file_id"], x["path"], x["start"], x["end"])
+    try:
+        path, problems = soundcraft.open_layers(files, config.HOME / "layers", program)
+    except (soundcraft.SoundCraftError, OSError) as e:
+        raise HTTPException(502, f"SoundCraft could not build the session: {e}")
+    return {"session": str(path), "problems": problems}
 
 
 @app.post("/file/{file_id}/reveal")
@@ -862,8 +1119,9 @@ def status():
     emb.update(ready=qmodel.model is not None and len(vindex) > 0, loading=qmodel.loading or vindex.loading, error=qmodel.error,
                read=vindex.progress[0], to_read=vindex.progress[1])   # vectors read so far, while they load
     # "api" goes up when a route gains something a client depends on (4: /search takes `meaning`; 5: /chat, /files; 6: saved chats; 7: chat search, /activity;
-    # 8: sort and pitch filters, /similar-file, /pick-file, suggestions; 9: /judged, /search takes `like` and `unlike`).
-    return {"api": 9, "files": n, "roots": roots, "scan": _scan, "embed": _embed, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
+    # 8: sort and pitch filters, /similar-file, /pick-file, suggestions; 9: /judged, /search takes `like` and `unlike`;
+    # 10: /sweep, /groups, /file/ID/timeline, /layers, /search takes traits).
+    return {"api": 10, "files": n, "roots": roots, "scan": _scan, "embed": _embed, "db": str(config.DB_PATH), "drag_icon": audio.drag_icon(),
             "embeddings": emb, "features": measured, "suggestions": waiting, "collections": _counts["collections"],
             "counted": _counts["counted"]}
 

@@ -48,6 +48,8 @@
           <option value="shortest">Shortest first</option>
           <option value="longest">Longest first</option>
         </select>
+        <button id="btn-sound" title="Only sounds with or without certain things in them, distant or close, dry or reverberant, indoors or outdoors">Sound</button>
+        <button id="btn-group" title="Sort the list into groups by how the sounds sound, and open the one that is right (G)">Group</button>
         <span class="spacer"></span>
         <span id="scan-status" title="Background work on the library. Sorting by level, pitch and so on covers the sounds measured so far."></span>
         <button id="btn-update" class="primary" title="Download the new version and reopen the app. Your libraries, index and chats stay as they are." hidden></button>
@@ -69,6 +71,8 @@
         <div><kbd>F</kbd> favorite</div>
         <div><kbd>X</kbd> not this</div>
         <div><kbd>S</kbd> more like this</div>
+        <div><kbd>G</kbd> group by sound</div>
+        <div><kbd>T</kbd> add to layers</div>
         <div><kbd>E</kbd> edit details</div>
         <div><kbd>A</kbd> ask the assistant</div>
         <div><kbd id="key-add">⌘</kbd>/<kbd>⇧</kbd> click: select several</div>
@@ -77,6 +81,7 @@
     </aside>
 
     <main id="main">
+      <div id="groups" hidden></div>
       <div class="thead">
         <span></span><span>Name</span><span>Description</span><span>Category</span><span>Library</span>
         <span class="num">Length</span><span class="num">Format</span>
@@ -105,6 +110,7 @@
     </aside>
 
     <footer id="player">
+      <div id="layers" hidden></div>
       <div class="now">
         <div class="now-text">
           <div id="now-name">No sound selected</div>
@@ -113,6 +119,7 @@
         <div id="now-meta"></div>
       </div>
       <div id="wave-wrap"><canvas id="wave"></canvas><div id="wave-msg"></div></div>
+      <div id="inside"></div>
       <div class="controls">
         <button id="btn-play" title="Play / pause (space)">Play</button>
         <span id="time">0:00.0 / 0:00.0</span>
@@ -126,6 +133,7 @@
       </div>
     </footer>
 
+    <div id="sound-pop" hidden></div>
     <div id="menu" hidden></div>
     <div id="toast" hidden></div>
     <div id="drop-hint" hidden><div>Drop a <b>folder</b> to add it as a library<br />a <b>sound</b> to find ones like it<br />a <b>video</b> to spot it</div></div>

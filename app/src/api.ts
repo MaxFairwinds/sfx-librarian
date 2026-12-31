@@ -31,6 +31,19 @@ export interface SuggestionSummary {
   waiting: number; likely_score: number;
 }
 export interface SearchResult { total: number; mode: "browse" | "all" | "any" | "error" | "hybrid" | "similar"; results: Row[] }
+export interface Group { label: string; like: string; ids: number[] }
+/** What each 10 seconds of a long recording has in it (names as in traits.ts). */
+export interface Timeline { windows: { start: number; end: number; in: string[] }[]; present: string[] }
+export interface LayerRef { file_id: number; db: number; start?: number; end?: number }
+type Params = Record<string, string | number | boolean | string[] | null | undefined>;
+function query(params: Params): string {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (Array.isArray(v)) for (const x of v) qs.append(k, x);
+    else if (v !== null && v !== undefined && v !== "" && v !== false) qs.set(k, String(v));
+  }
+  return qs.toString();
+}
 export interface Library {
   id: number; name: string; notes: string | null; n: number;
 }
@@ -63,11 +76,13 @@ const json = (method: string, body?: unknown): RequestInit =>
   ({ method, headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
 
 export const api = {
-  search: (params: Record<string, string | number | boolean | null | undefined>, signal?: AbortSignal) => {
-    const qs = new URLSearchParams();
-    for (const [k, v] of Object.entries(params)) if (v !== null && v !== undefined && v !== "" && v !== false) qs.set(k, String(v));
-    return req<SearchResult>(`/search?${qs}`, { signal });
-  },
+  search: (params: Params, signal?: AbortSignal) => req<SearchResult>(`/search?${query(params)}`, { signal }),
+  /** A list of sounds in a few groups by how they sound; empty when it is too short for that. */
+  groups: (ids: number[], starts: Record<number, number>) => req<{ groups: Group[] }>("/groups", json("POST", { ids, starts })),
+  timeline: (id: number, signal?: AbortSignal) => req<Timeline>(`/file/${id}/timeline`, { signal }),
+  /** The layers played together, written as one WAV; its path. */
+  layersExport: (layers: LayerRef[]) => req<{ path: string }>("/layers/export", json("POST", { layers })),
+  layersSoundcraft: (layers: LayerRef[]) => req<{ session: string; problems: string[] }>("/layers/soundcraft", json("POST", { layers })),
   facets: () => req<Facets>("/facets"),
   status: () => req<Status>("/status"),
   peaks: (id: number, signal?: AbortSignal, ahead = false) => req<{ duration: number; peaks: number[] }>(`/file/${id}/peaks${ahead ? "?ahead=true" : ""}`, { signal }),
@@ -91,7 +106,7 @@ export const api = {
   /** Mark a sound as not the one wanted (in the search or list named by `wanted`), or take the mark off. */
   judge: (file_id: number, no: boolean, wanted: string) => req("/judged", json("POST", { file_id, no, wanted })),
   files: (ids: number[]) => req<SearchResult>(`/files?ids=${ids.join(",")}`),
-  similar: (id: number) => req<SearchResult>(`/similar?file_id=${id}&limit=200`),
+  similar: (id: number, params: Params = {}) => req<SearchResult>(`/similar?${query({ ...params, file_id: id, limit: 200 })}`),
   setInCollection: (collection: number, file: number, on: boolean) =>
     req(`/collections/${collection}/files/${file}`, json(on ? "PUT" : "DELETE")),
   createCollection: (name: string) => req<Collection>("/collections", json("POST", { name })),

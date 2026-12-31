@@ -361,6 +361,33 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def _started(app: str, wait: float) -> Live:
+    """SoundCraft, started with its control port and ready for commands."""
+    import time
+
+    port = _free_port()
+    proc = subprocess.Popen([app, "--control", str(port)], **_quiet(), **_apart())
+    deadline = time.time() + wait
+    while True:
+        if proc.poll() is not None:
+            raise SoundCraftError("SoundCraft closed before it was ready. Open it once by hand to check that it starts.")
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return Live(port)
+        except (OSError, SoundCraftError):
+            if time.time() > deadline:
+                raise SoundCraftError(f"SoundCraft did not answer within {wait:.0f} seconds of being started.")
+            time.sleep(0.5)
+
+
+def _quiet() -> dict:
+    return {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+
+
+def _apart() -> dict:
+    return {"creationflags": 0x00000008 | 0x00000200} if os.name == "nt" else {"start_new_session": True}
+
+
 def open_in_app(sheet: dict, out: Path, app: str, log=lambda s: None, wait: float = 90.0) -> tuple[Path, list[str]]:
     """Opens the spotting session in the SoundCraft app, which stays open afterwards.
 
@@ -368,31 +395,59 @@ def open_in_app(sheet: dict, out: Path, app: str, log=lambda s: None, wait: floa
     started with its control port, the session is built in it while the user watches, and saved: this needs
     no soundcraft-cli, which SoundCraft's Mac download does not include.
     """
-    import time
-
     path = session_path(out)
-    quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-    apart = {"creationflags": 0x00000008 | 0x00000200} if os.name == "nt" else {"start_new_session": True}
     sheet_file = out / "cue_sheet.json"
     if path.is_file() and (not sheet_file.is_file() or path.stat().st_mtime >= sheet_file.stat().st_mtime):
-        subprocess.Popen([app, str(path)], **quiet, **apart)
+        subprocess.Popen([app, str(path)], **_quiet(), **_apart())
         return path, []
-    port = _free_port()
-    proc = subprocess.Popen([app, "--control", str(port)], **quiet, **apart)
-    deadline, sc = time.time() + wait, None
-    while sc is None:
-        if proc.poll() is not None:
-            raise SoundCraftError("SoundCraft closed before it was ready. Open it once by hand to check that it starts.")
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
-            sc = Live(port)
-        except (OSError, SoundCraftError):
-            if time.time() > deadline:
-                raise SoundCraftError(f"SoundCraft did not answer within {wait:.0f} seconds of being started.")
-            time.sleep(0.5)
+    sc = _started(app, wait)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         problems = build(sc, sheet, log)
+        sc.run("session.save_as", {"path": str(path), "replace": True})
+    finally:
+        sc.close()
+    return path, problems
+
+
+def build_layers(sc, layers: list[dict]) -> list[str]:
+    """Sounds meant to play together ({"path", "name", "db"}) as a new session in `sc`: a track each from the start,
+    at its level, shorter beds repeated to the length of the longest and hits there once (audio.BED). Returns what
+    went wrong."""
+    from .audio import BED
+
+    problems: list[str] = []
+    rate = int(sc.run("session.new", {"name": "Layers"}).get("sample_rate") or 48000)
+    placed = []
+    for n, x in enumerate(layers, 1):
+        track = f"{n} {os.path.splitext(x['name'])[0]}"[:60]
+        try:
+            sc.run("track.new", {"kind": "audio", "format": "stereo", "name": track})
+            made = sc.run("file.import_audio", {"path": x["path"], "track": track, "at": {"seconds": 0}, "new_tracks": False})
+            placed.append((track, made["imported"][0]["clip"], made["imported"][0]["frames"]))
+            if x["db"]:
+                sc.run("mix.volume", {"track": track, "db": round(x["db"], 1)})
+        except (SoundCraftError, KeyError, IndexError) as e:
+            problems.append(f"{x['name']}: {e}")
+    longest = max((frames for *_, frames in placed), default=0)
+    for track, clip, frames in placed:
+        if BED * rate <= frames < longest - rate // 100:
+            try:
+                sc.run("clip.loop", {"clips": [clip], "length": longest})
+            except SoundCraftError as e:
+                problems.append(f"{track}: {e}")
+    return problems
+
+
+def open_layers(layers: list[dict], folder: Path, app: str, wait: float = 90.0) -> tuple[Path, list[str]]:
+    """Starts the SoundCraft app with these layers as a new session, saved in a folder of its own."""
+    import time
+
+    path = folder / time.strftime("%Y-%m-%d %H.%M.%S") / "Layers.scraft"
+    sc = _started(app, wait)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        problems = build_layers(sc, layers)
         sc.run("session.save_as", {"path": str(path), "replace": True})
     finally:
         sc.close()
